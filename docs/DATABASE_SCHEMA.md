@@ -1,257 +1,83 @@
-# SentinelX — Database Schema & Entity Specification
+# SentinelX — Database Schema (PostgreSQL 16)
 
-> Tài liệu này chuẩn hóa mô hình dữ liệu quan hệ (PostgreSQL RDBMS), sơ đồ thực thể liên kết (ERD) và ràng buộc toàn vẹn cho toàn bộ các module trong hệ thống SentinelX.
-> 
-> Triển khai vật lý (SQLAlchemy ORM & Alembic migrations) sẽ được đưa vào codebase từng bước theo đúng thứ tự các milestone trong `docs/FOUNDATION_ROADMAP.md`.
+Schema thực tế khớp với SQLAlchemy models (`src/sentinelx_controller/modules/*/models.py`) và Alembic head **`0011_lb_control_plane`** (**14 bảng**).
+
+> Controller sử dụng **duy nhất PostgreSQL**. Riêng Agent có 1 file SQLite cục bộ (`commands.sqlite3`) chỉ dùng làm receipt journal để đảm bảo idempotent khi nhận lại lệnh.
 
 ---
 
-## 1. Sơ đồ quan hệ thực thể (ERD)
+## 1. Sơ đồ quan hệ (ERD)
 
 ```mermaid
 erDiagram
-    PROJECTS ||--o{ NODES : "contains"
-    NODES ||--o{ AGENT_ENROLLMENTS : "has"
-    NODES ||--o{ TELEMETRY_METRIC_SAMPLES : "reports"
-    NODES ||--o{ NETWORK_FEATURES : "reports"
-    NODES ||--o{ DETECTION_EVENTS : "triggers"
-    NODES ||--o{ DEFENSE_ACTIONS : "executes_on"
-    
-    DETECTION_EVENTS }o--o| INCIDENTS : "grouped_into"
-    INCIDENTS ||--o{ DEFENSE_ACTIONS : "causes"
-    DEFENSE_POLICIES ||--o{ DEFENSE_ACTIONS : "governs"
-    DEFENSE_ACTIONS ||--o| RECOVERY_ACTIONS : "recovered_by"
-    
-    LB_BACKEND_POOLS ||--o{ LB_BACKENDS : "contains"
-    NODES ||--o| LB_BACKENDS : "maps_to"
-    LB_BACKENDS ||--o{ LB_HEALTH_LOGS : "health_history"
+    projects ||--o{ nodes : contains
+    projects ||--o{ incidents : scopes
+    projects ||--o{ defense_policies : defines
+    projects ||--o{ ip_whitelist : protects
+    nodes ||--o{ agent_enrollments : enrolls
+    nodes ||--o{ telemetry_metric_samples : reports
+    nodes ||--o{ telemetry_network_windows : captures
+    nodes ||--|| detection_node_state : tracks
+    nodes ||--o{ detection_events : triggers
+    nodes ||--o{ policy_decisions : records
+    nodes ||--o{ policy_execution_state : throttles
+    nodes ||--o{ defense_actions : executes
+    incidents ||--o{ detection_events : aggregates
+    incidents ||--o{ defense_actions : mitigates
+    incidents ||--o{ recovery_actions : recovers
+    defense_policies ||--o{ defense_actions : authorizes
+    defense_actions ||--o{ recovery_actions : reverts
 ```
 
 ---
 
-## 2. Bảng phân loại Module & Thực thể
+## 2. Danh mục 14 bảng
 
-| Module / Bounded Context | Tên bảng (Table) | Mục đích lưu trữ | Milestone triển khai |
-|---|---|---|---|
-| **Projects & Nodes** | `projects` | Dự án / Cụm hạ tầng phân vùng logic | Milestone F5 |
-| | `nodes` | Danh sách máy chủ Linux quản trị (Agent Host) | Milestone F5 |
-| | `agent_enrollments` | Lịch sử xác thực token, bắt tay kết nối Agent $\rightarrow$ Controller | Milestone F6 |
-| **Telemetry** | `telemetry_metric_samples` | Dữ liệu chuỗi thời gian: CPU, RAM, Disk, Network IO | Milestone F8 |
-| | `network_features` | Đặc trưng mạng gộp (SYN rate, connection counts, port stats) | Milestone M2 |
-| **Detection & Incidents** | `detection_events` | Các sự kiện bất thường do Detector bắn ra | Milestone M3, M4 |
-| | `incidents` | Vụ việc / Chu kỳ sự cố tấn công (gom các detection events) | Milestone M5 |
-| **Policy & Defense** | `defense_policies` | Quy tắc & chính sách phản ứng (Ngưỡng kích hoạt, Action) | Milestone M5 |
-| | `ip_whitelist` | Danh sách IP an toàn nội bộ (CẤM chặn nhầm) | Milestone M5 |
-| | `defense_actions` | Lệnh phòng thủ (Block IP nftables, rate-limit, ACK từ Agent) | Milestone M6, M7 |
-| **Recovery** | `recovery_actions` | Lịch sử hoàn tác / Unblock IP / Khôi phục dịch vụ | Milestone M8 |
-| **Load Balancer** | `lb_backend_pools` | Nhóm backend upstream cho Load Balancer | Milestone F12 |
-| | `lb_backends` | Danh sách backend, trạng thái Health (`HEALTHY`) & Routing (`ENABLED/EJECTED`) | Milestone F12, F13 |
-| | `lb_health_logs` | Lịch sử active HTTP health check của LB | Milestone F13 |
+### Registry & LB Control Plane
+1. **`projects`**: `id` (PK), `name` (unique), `description`, `lb_config` (JSONB), `created_at`, `updated_at`.
+2. **`nodes`**: `id` (PK), `project_id` (FK), `hostname`, `ip_address`, `os_info`, `lb_role` (`standalone` | `lb_backend`), `lb_backend_port`, `lb_health_path`, `agent_version`, `agent_capabilities` (JSONB — lưu hardware info & node settings preset), `status`, `last_seen_at`, `created_at`, `updated_at`.
+3. **`agent_enrollments`**: `id` (PK), `node_id` (FK), `enrollment_token` (unique), `status`, `agent_id`, `expires_at`, `enrolled_at`, `created_at`, `updated_at`.
 
----
+### Telemetry
+4. **`telemetry_metric_samples`**: `id` (PK), `node_id` (FK), `observed_at`, `received_at`, `cpu_usage_pct`, `memory_usage_pct`, `disk_usage_pct` (nullable), `network_rx_bytes` (nullable), `network_tx_bytes` (nullable).
+5. **`telemetry_network_windows`**: Composite PK `(node_id, window_id)`, `window_start`, `window_end`, `received_at`, `interface`, `features` (JSONB), `omitted_packets`, `skipped_windows`.
 
-## 3. Chi tiết Cấu trúc Bảng & Khóa (Schema Specs)
+### Detection & Incidents
+6. **`detection_events`**: `id` (PK), `incident_id` (FK nullable), `node_id` (FK), `detector_name`, `severity`, `attacker_ip`, `confidence_score`, `details` (JSONB), `detected_at`.
+7. **`detection_node_state`**: `node_id` (PK/FK), `state` (JSONB — trạng thái đếm mẫu liên tiếp & baseline theo node).
+8. **`incidents`**: `id` (PK), `project_id` (FK), `node_id` (FK nullable), `title`, `status`, `severity`, `correlation_key`, `started_at`, `last_event_at`, `resolved_at`, `summary`.
 
-### 3.1. Quản trị Hạ tầng & Node (`Projects` & `Nodes`)
-
-```sql
--- 1. projects: Phân vùng quản trị hạ tầng
-CREATE TABLE projects (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name VARCHAR(100) NOT NULL UNIQUE,
-    description TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- 2. nodes: Các máy chủ Linux được quản trị bởi SentinelX Agent
-CREATE TABLE nodes (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-    hostname VARCHAR(255) NOT NULL,
-    ip_address INET NOT NULL,
-    os_info VARCHAR(255),
-    agent_version VARCHAR(50),
-    status VARCHAR(20) NOT NULL DEFAULT 'UNENROLLED', -- 'ONLINE', 'OFFLINE', 'UNENROLLED'
-    last_seen_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT uq_node_project_ip UNIQUE (project_id, ip_address)
-);
-CREATE INDEX idx_nodes_status ON nodes (status);
-
--- 3. agent_enrollments: Quản lý token & xác thực Agent ban đầu
-CREATE TABLE agent_enrollments (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    node_id UUID NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-    enrollment_token VARCHAR(255) NOT NULL UNIQUE,
-    status VARCHAR(20) NOT NULL DEFAULT 'PENDING',    -- 'PENDING', 'APPROVED', 'REVOKED'
-    expires_at TIMESTAMPTZ NOT NULL,
-    enrolled_at TIMESTAMPTZ
-);
-```
-
-### 3.2. Dữ liệu Giám sát (`Telemetry` - Time-series)
-
-```sql
--- 4. telemetry_metric_samples: CPU, RAM, Disk, IO tải về theo batch
-CREATE TABLE telemetry_metric_samples (
-    id BIGSERIAL PRIMARY KEY,
-    node_id UUID NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-    observed_at TIMESTAMPTZ NOT NULL,   -- Thời điểm Agent đo được
-    received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    cpu_usage_pct NUMERIC(5, 2) NOT NULL,
-    memory_usage_pct NUMERIC(5, 2) NOT NULL,
-    disk_usage_pct NUMERIC(5, 2) NOT NULL,
-    network_rx_bytes BIGINT NOT NULL DEFAULT 0,
-    network_tx_bytes BIGINT NOT NULL DEFAULT 0,
-    process_count INT,
-    extra_details JSONB
-);
-CREATE INDEX idx_telemetry_node_time ON telemetry_metric_samples (node_id, observed_at DESC);
-
--- 5. network_features: Đặc trưng mạng đã qua sliding-window aggregation
-CREATE TABLE network_features (
-    id BIGSERIAL PRIMARY KEY,
-    node_id UUID NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-    window_start TIMESTAMPTZ NOT NULL,
-    window_end TIMESTAMPTZ NOT NULL,
-    syn_packet_count INT NOT NULL DEFAULT 0,
-    ack_packet_count INT NOT NULL DEFAULT 0,
-    udp_packet_count INT NOT NULL DEFAULT 0,
-    unique_source_ips INT NOT NULL DEFAULT 0,
-    top_targeted_ports JSONB,
-    traffic_rate_pps NUMERIC(10, 2)
-);
-CREATE INDEX idx_network_features_node_time ON network_features (node_id, window_end DESC);
-```
-
-### 3.3. Phát hiện & Quản lý Sự cố (`Detection` & `Incidents`)
-
-```sql
--- 6. incidents: Vụ việc an ninh / tấn công tổng hợp
-CREATE TABLE incidents (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-    title VARCHAR(255) NOT NULL,
-    status VARCHAR(30) NOT NULL DEFAULT 'DETECTED',  -- 'DETECTED', 'MITIGATING', 'RESOLVED', 'FALSE_POSITIVE'
-    severity VARCHAR(20) NOT NULL,                    -- 'LOW', 'MEDIUM', 'HIGH', 'CRITICAL'
-    started_at TIMESTAMPTZ NOT NULL,
-    resolved_at TIMESTAMPTZ,
-    summary TEXT
-);
-
--- 7. detection_events: Sự kiện bất thường bắn ra từ Detector
-CREATE TABLE detection_events (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    incident_id UUID REFERENCES incidents(id) ON DELETE SET NULL,
-    node_id UUID NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-    detector_name VARCHAR(100) NOT NULL,
-    severity VARCHAR(20) NOT NULL,
-    attacker_ip INET,
-    confidence_score NUMERIC(4, 3),
-    details JSONB NOT NULL,
-    detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX idx_detection_events_node_time ON detection_events (node_id, detected_at DESC);
-```
-
-### 3.4. Chính sách, Phòng thủ & Phục hồi (`Policy`, `Defense`, `Recovery`)
-
-```sql
--- 8. ip_whitelist: Danh sách dải mạng an toàn tuyệt đối không bao giờ chặn
-CREATE TABLE ip_whitelist (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-    ip_or_cidr CIDR NOT NULL,
-    description VARCHAR(255),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- 9. defense_policies: Quy tắc phản ứng tự động khi phát hiện tấn công
-CREATE TABLE defense_policies (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-    name VARCHAR(100) NOT NULL,
-    event_type VARCHAR(100) NOT NULL,
-    action_type VARCHAR(50) NOT NULL,   -- 'BLOCK_IP_NFTABLES', 'RATE_LIMIT', 'RESTART_SERVICE'
-    is_auto_execute BOOLEAN NOT NULL DEFAULT TRUE,
-    cooldown_seconds INT NOT NULL DEFAULT 300,
-    block_duration_seconds INT NOT NULL DEFAULT 1800,
-    enabled BOOLEAN NOT NULL DEFAULT TRUE
-);
-
--- 10. defense_actions: Lệnh phòng thủ Controller gửi xuống Agent
-CREATE TABLE defense_actions (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    incident_id UUID REFERENCES incidents(id) ON DELETE SET NULL,
-    policy_id UUID REFERENCES defense_policies(id) ON DELETE SET NULL,
-    node_id UUID NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-    action_type VARCHAR(50) NOT NULL,
-    target_ip INET,
-    command_payload JSONB NOT NULL,
-    status VARCHAR(30) NOT NULL DEFAULT 'PENDING', -- 'PENDING', 'SENT', 'APPLIED', 'FAILED', 'REVERTED'
-    agent_ack_at TIMESTAMPTZ,
-    error_message TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- 11. recovery_actions: Hoàn tác chặn / phục hồi dịch vụ
-CREATE TABLE recovery_actions (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    defense_action_id UUID NOT NULL REFERENCES defense_actions(id) ON DELETE CASCADE,
-    reason VARCHAR(255) NOT NULL,                  -- 'TIMEOUT_EXPIRED', 'MANUAL_UNBLOCK', 'FALSE_POSITIVE'
-    status VARCHAR(30) NOT NULL DEFAULT 'PENDING', -- 'PENDING', 'SUCCESS', 'FAILED'
-    executed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-```
-
-### 3.5. Cân bằng tải & Giám sát Backend (`Load Balancer`)
-
-```sql
--- 12. lb_backend_pools: Nhóm backend upstream
-CREATE TABLE lb_backend_pools (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name VARCHAR(100) NOT NULL UNIQUE,
-    algorithm VARCHAR(50) NOT NULL DEFAULT 'ROUND_ROBIN', -- 'ROUND_ROBIN', 'LEAST_IN_FLIGHT'
-    listen_port INT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- 13. lb_backends: Danh sách backend upstream và trạng thái kép (Health & Routing)
-CREATE TABLE lb_backends (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    pool_id UUID NOT NULL REFERENCES lb_backend_pools(id) ON DELETE CASCADE,
-    node_id UUID REFERENCES nodes(id) ON DELETE SET NULL,
-    backend_ip INET NOT NULL,
-    backend_port INT NOT NULL,
-    weight INT NOT NULL DEFAULT 1,
-    health_status VARCHAR(20) NOT NULL DEFAULT 'HEALTHY', -- 'HEALTHY', 'SUSPECT', 'UNHEALTHY', 'RECOVERING'
-    routing_status VARCHAR(20) NOT NULL DEFAULT 'ENABLED', -- 'ENABLED', 'EJECTED', 'DRAINING'
-    consecutive_failures INT NOT NULL DEFAULT 0,
-    consecutive_successes INT NOT NULL DEFAULT 0,
-    last_checked_at TIMESTAMPTZ,
-    CONSTRAINT uq_backend_ip_port UNIQUE (pool_id, backend_ip, backend_port)
-);
-
--- 14. lb_health_logs: Nhật ký kiểm tra sức khỏe chủ động (HTTP Active Health Check)
-CREATE TABLE lb_health_logs (
-    id BIGSERIAL PRIMARY KEY,
-    backend_id UUID NOT NULL REFERENCES lb_backends(id) ON DELETE CASCADE,
-    status_code INT,
-    response_time_ms NUMERIC(8, 2),
-    is_healthy BOOLEAN NOT NULL,
-    error_detail TEXT,
-    checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX idx_lb_health_logs_backend_time ON lb_health_logs (backend_id, checked_at DESC);
-```
+### Policy, Defense & Recovery
+9. **`defense_policies`**: `id` (PK), `project_id` (FK), `name`, `event_type`, `action_type`, `target_params` (JSONB), `is_auto_execute`, `cooldown_seconds`, `block_duration_seconds`, `enabled`, `priority`.
+10. **`ip_whitelist`**: `id` (PK), `project_id` (FK), `ip_or_cidr`, `description`, `created_at`.
+11. **`policy_decisions`**: `id` (PK), `node_id` (FK), `event_id` (FK nullable), `created_at`, `snapshot` (JSONB — audit trail).
+12. **`policy_execution_state`**: Composite PK `(key, node_id)`, `last_authorized_at` (cooldown bền vững xuyên restart/multi-worker).
+13. **`defense_actions`**: `id` (PK), `incident_id` (FK nullable), `policy_id` (FK nullable), `node_id` (FK), `action_type`, `target_ip`, `command_payload` (JSONB), `status`, `agent_ack_at`, `error_message`, `created_at`, `expires_at`, `leased_until`, `delivery_token`, `attempts`, `applied_at`, `executed_at`, `effective_until`, `execution_metadata` (JSONB).
+14. **`recovery_actions`**: `id` (PK), `defense_action_id` (FK), `incident_id` (FK nullable), `node_id` (FK nullable), `command_id`, `reason`, `status`, `executed_at`, `attempts`, `next_retry_at`, `error_message`, `resolution_done`.
 
 ---
 
-## 4. Nguyên tắc Triển khai Mã nguồn
+## 3. Lịch sử Alembic Migrations
 
-1. **Không tạo shared ORM**: Mỗi module trong Controller (`projects`, `nodes`, `telemetry`, v.v.) tự chứa model ORM của mình bên trong `infrastructure/database/` của module đó.
-2. **Không cho Agent import ORM**: Agent chỉ giao tiếp qua JSON HTTP tương ứng với Wire Contracts (`sentinelx_common/contracts`).
-3. **Tuân thủ thứ tự Milestone**: Bảng chỉ được tạo qua Alembic migration khi bước vào milestone tương ứng của roadmap.
-    
+| Revision | Nội dung |
+|---|---|
+| `0001_f5_projects_and_nodes` | Bảng `projects`, `nodes` |
+| `0002_f6_agent_enrollments` | Bảng `agent_enrollments` |
+| `0003_f8_telemetry_metric_samples` | Bảng `telemetry_metric_samples` |
+| `0004_m2_network_windows` / `0004_m3_detection_events` → `0005_merge_m2_m3` | Telemetry mạng & detection events |
+| `0006_detection_state` | Bảng `detection_node_state` |
+| `0007_m5_incidents_and_policies` | `incidents`, `defense_policies`, `ip_whitelist` |
+| `0008_m6_defense_actions` | `defense_actions` |
+| `0009_m8_recovery_actions` | `recovery_actions` |
+| `0010_core_reliability` | Lease/token fencing, `policy_decisions`, `policy_execution_state`, `correlation_key`, `effective_until` |
+| `0011_lb_control_plane` | `projects.lb_config`, `nodes.lb_role`, `lb_backend_port`, `lb_health_path` |
+
+---
+
+## 4. Retention & Bảo trì
+
+Chạy CLI dọn dẹp dữ liệu telemetry cũ khi cần:
+
+```bash
+uv run python -m sentinelx_controller.maintenance
+```

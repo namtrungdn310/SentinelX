@@ -1,630 +1,116 @@
-# SentinelX — System Architecture
+# SentinelX — Kiến trúc hệ thống
 
-## 1. Architectural Style
+## 1. Tổng quan đa máy chủ (Multi-Host)
 
-### Controller
-**Modular Monolith**
-
-### Separate Runtime Processes
-- SentinelX Agent
-- SentinelX Load Balancer
-- Dashboard
-
-Kiến trúc này được chọn để:
-- deployment đơn giản cho nhóm 2 sinh viên;
-- debug nhanh;
-- demo ổn định;
-- giữ module boundary rõ;
-- vẫn phản ánh mô hình triển khai của một sản phẩm quản trị hạ tầng thực tế.
-
----
-
-## 2. System Context
+SentinelX tách biệt rõ 4 runtime độc lập giao tiếp hoàn toàn qua HTTP/JSON và WebSocket với địa chỉ cấu hình qua YAML / env var:
 
 ```mermaid
 flowchart LR
-    Admin[System Administrator]
-    Dashboard[React/Vite Dashboard]
-    Controller[SentinelX Controller]
-    DB[(PostgreSQL)]
-    LB[SentinelX HTTP Load Balancer]
+    Client["Client / Attacker"] -->|"HTTP :8080"| LB["sentinelx_lb (aiohttp)"]
+    LB -->|"Proxy + /health"| B1["Backend 01 (:8080)"]
+    LB -->|"Proxy + /health"| B2["Backend 02 (:8080)"]
 
-    User[Website/App Users]
+    A1["Agent 01 (Linux daemon)"] -->|"REST Push (enroll, heartbeat, metrics, net-windows, ack)"| Ctrl["sentinelx_controller (FastAPI :8000)"]
+    A2["Agent 02 (Linux daemon)"] -->|"REST Push"| Ctrl
+    Ctrl -->|"Piggybacked Commands (Heartbeat)"| A1
+    Ctrl -->|"Piggybacked Commands (Heartbeat)"| A2
 
-    N1[Linux Node A + Agent]
-    N2[Linux Node B + Agent]
-    N3[Linux Node C + Agent]
-
-    Admin --> Dashboard
-    Dashboard <--> Controller
-    Controller <--> DB
-
-    User --> LB
-    LB --> N1
-    LB --> N2
-    LB --> N3
-
-    N1 --> Controller
-    N2 --> Controller
-    N3 --> Controller
+    Ctrl -->|"asyncpg :5432"| PG["PostgreSQL 16"]
+    Ctrl -->|"PUT/PATCH/POST /lb/admin/*"| LB
+    UI["Dashboard SPA (:5174)"] <-->|"REST /api/v1 + WS /api/v1/ws"| Ctrl
 ```
+
+> Không thành phần nào được hard-code `localhost`. Xem [docs/DOCKER_LAB.md](DOCKER_LAB.md) (Level 1) và [docs/LEVEL2_RUNBOOK.md](LEVEL2_RUNBOOK.md) (Level 2).
 
 ---
 
-## 3. Multi-Host Architecture Requirement
+## 2. Cấu trúc các package (`src/`)
 
-SentinelX là một networked system và **không được thiết kế với giả định tất cả component chạy trên cùng một máy**.
+### 2.1 `sentinelx_common`
+Chỉ chứa thành phần dùng chung không gắn DB/business logic:
+- `contracts/`: Pydantic v2 wire contracts cho `agents`, `nodes`, `projects`, `telemetry`, `network`, `detection`, `incidents`, `policy`, `defense`, `recovery`, `command_parameters`, `realtime`.
+- `config/yaml_loader.py`: nạp YAML an toàn.
+- `observability/logging.py`: structured logging (text/JSON).
+- `utils/`: `time.py` (`ensure_utc`), `network.py` (CIDR/IP helpers).
 
-Controller, Agent, Load Balancer và backend workloads phải có khả năng chạy trên các physical machine/VM khác nhau.
+### 2.2 `sentinelx_controller` (Modular Monolith)
+- `app.py`, `config.py`, `main.py`, `maintenance.py` (CLI dọn dữ liệu retention cũ).
+- `api/`: correlation middleware, router tổng `/api/v1`, WebSocket `/api/v1/ws`.
+- `infrastructure/`:
+  - `database/`: async SQLAlchemy engine/session, advisory lock (`locking.py`), readiness probe.
+  - `realtime/`: `RealtimeHub` (broadcast bounded timeout, tự prune socket lỗi) + `CommittedPublisher` (chỉ phát WS sau khi transaction DB commit).
+- `modules/` (9 feature modules, mỗi module tách `models.py`, `repository.py`, `service.py`, `router.py`):
+  1. `system`: `/health`, `/ready`, agent bundle info & download (`bundle_service.py`).
+  2. `projects`: CRUD project, dynamic LB control plane (`lb_coordinator.py`, `lb_router.py`).
+  3. `nodes`: node registry, enrollment tokens, enroll, heartbeat, project/node telemetry presets.
+  4. `telemetry`: resource metrics (`service.py`) & network aggregate windows (`network_service.py`), retention (`maintenance.py`).
+  5. `detection`: `DetectionEngine` + 6 detector (CPU, Memory, Disk, SYN Flood, Port Scan, Traffic Spike) + state DB theo node (`detection_node_state`).
+  6. `incidents`: gom nhóm event theo `correlation_key` + quiet period trước khi auto-resolve.
+  7. `policy`: `PolicyEngine` stateless, đánh giá policy & IP whitelist, lưu `policy_decisions` & cooldown DB (`policy_execution_state`).
+  8. `defense`: tạo/quản lý `defense_actions`, cấp phát lệnh Command Protocol v2 có lease + `delivery_token`, xử lý ACK.
+  9. `recovery`: tự động quét TTL hết hạn (`scan-expired`), tạo `UNBLOCK_IP_NFTABLES`, retry backoff, gỡ chặn thủ công (`revert`).
 
-Ví dụ:
+### 2.3 `sentinelx_agent`
+- `cli.py`, `main.py`, `config.py` (`AgentSettings` flat env `SENTINELX_*`), `identity.py`, `client.py`, `daemon.py`, `telemetry.py` (`TelemetryBatcher`).
+- `collectors/`: `RealResourceCollector` (`psutil` + `/proc`).
+- `network/`: `capture.py` (`scapy`/`libpcap` chỉ lấy metadata header, không lưu raw PCAP), `aggregation.py` (sliding window), `runtime.py`.
+- `defense/`:
+  - `validator.py`: `LocalSafetyValidator` (chặn thao tác lên loopback, Controller IP/DNS, local IPs, `protected_cidrs`, service hệ thống).
+  - `journal.py`: SQLite receipt journal cục bộ để idempotent khi Controller retry lệnh.
+  - `processor.py`: hàng đợi lệnh giới hạn, điều phối executor theo chế độ.
+  - `executors/`: `nftables.py` (table `inet sentinelx`, owner UUID comment, bounded TTL), `recovery.py` (`RESTART_SERVICE`, `CLEAR_OS_CACHE`, `ADAPTIVE`), `simulated.py` (safe mode mặc định), `noop.py`.
 
-```text
-Machine A — 192.168.1.10
-├── SentinelX Controller
-├── Dashboard
-└── SentinelX Load Balancer
-
-           │
-           │ LAN / IP Network
-           │
-     ┌─────┴─────┐
-     │           │
-     ▼           ▼
-
-Machine B      Machine C
-192.168.1.20   192.168.1.30
-
-Backend01      Backend02
-Agent01        Agent02
-```
-
-### Architecture MUST NOT assume
-
-```text
-Controller Host == Agent Host
-```
-
-```text
-Load Balancer Host == Backend Host
-```
-
-```text
-All Services == localhost
-```
-
-```text
-All Nodes == Same Docker Host
-```
-
-### Network addresses must be configurable
-
-Tối thiểu:
-
-- Controller bind host;
-- Controller port;
-- Agent Controller URL;
-- LB listen host;
-- LB listen port;
-- backend host/IP;
-- backend port.
-
-`localhost` hoặc Docker service name có thể được dùng trong development profile, nhưng không được hard-code thành application assumption.
+### 2.4 `sentinelx_lb`
+Cấu trúc phẳng (env `SENTINELX_LB_*`):
+- `config.py`, `main.py`, `server.py` (aiohttp app + `/health`, `/lb/status`, `/lb/admin/*`, catch-all proxy).
+- `pool.py`: danh sách `Backend` với 2 cờ độc lập `is_healthy` (active probe) và `admin_enabled` (drain thủ công). Chỉ route khi `is_healthy and admin_enabled`.
+- `balancer.py`: `round_robin` và `least_in_flight`.
+- `health.py`: vòng lặp active HTTP `/health` check với `failure_threshold` / `success_threshold`.
+- `proxy.py`: reverse proxy giữ headers/status, tracking `in_flight` và error counters.
 
 ---
 
-## 4. Controller Architecture
+## 3. Pipeline phát hiện → phòng thủ → khôi phục
 
-```text
-sentinelx_controller/
-├── api/
-├── modules/
-│   ├── system/
-│   ├── projects/
-│   ├── nodes/
-│   ├── telemetry/
-│   ├── detection/
-│   ├── incidents/
-│   ├── policy/
-│   ├── defense/
-│   └── recovery/
-└── infrastructure/
-    ├── database/
-    ├── events/
-    └── realtime/
+```mermaid
+flowchart TD
+    T["Batch Metric / Network Window"] --> Tx["DB Transaction + Advisory/Row Lock"]
+    Tx --> Det["DetectionEngine (6 detectors)"]
+    Det --> Inc["Incident Correlation (correlation_key)"]
+    Inc --> Pol["PolicyEngine (whitelist + protected CIDRs + DB cooldown)"]
+    Pol --> Def["DefenseAction (PENDING, Command Protocol v2)"]
+    Def -->|"Heartbeat Poll (lease + delivery_token)"| Ag["Agent CommandProcessor"]
+    Ag --> Val["LocalSafetyValidator + SQLite Journal"]
+    Val --> Exec["NftablesDefenseExecutor / ServiceRecoveryExecutor / Simulated"]
+    Exec -->|"POST /defense/actions/{id}/ack"| Ack["APPLIED / SIMULATED / SKIPPED / FAILED"]
+    Ack -->|"effective_until expired / manual revert"| Rec["RecoveryAction -> UNBLOCK_IP_NFTABLES"]
+    Tx -->|"After Commit Only"| Pub["CommittedPublisher -> RealtimeHub WS"]
 ```
 
-Controller là một deployment/process nhưng được chia theo business capability.
+### Danh sách 6 Detector hiện có
 
-Một module trưởng thành có thể có:
-
-```text
-module/
-├── domain/
-├── application/
-├── infrastructure/
-├── router.py
-└── public.py
-```
-
-Không bắt buộc tạo đủ subfolder khi module còn nhỏ.
+| Detector | Nguồn | Điều kiện chính |
+|---|---|---|
+| `cpu_threshold_detector` | `telemetry_metric_samples` | Vượt ngưỡng liên tiếp theo `cpu_overload_window_seconds` |
+| `memory_threshold_detector` | `telemetry_metric_samples` | Vượt ngưỡng liên tiếp |
+| `disk_threshold_detector` | `telemetry_metric_samples` | Vượt ngưỡng liên tiếp (bỏ qua khi `disk_usage_pct` = `NULL`) |
+| `syn_flood_detector` | `telemetry_network_windows` | Lưu lượng SYN cao và tỷ lệ SYN/ACK bất thường theo `source_ip` |
+| `port_scan_detector` | `telemetry_network_windows` | Số cổng đích phân biệt cao từ cùng `source_ip` |
+| `traffic_spike_detector` | `telemetry_network_windows` | Đột biến packet/byte rate (bao gồm UDP flood) |
 
 ---
 
-## 5. Module Communication Rules
+## 4. Dynamic LB Control Plane (ADR-0007)
 
-Controller module không được truy cập trực tiếp implementation nội bộ hoặc database repository của module khác.
-
-Allowed:
-
-```text
-Module A
-  ↓
-Module B Public Interface
-```
-
-hoặc:
-
-```text
-Module A
-  ↓
-Domain/Application Event
-  ↓
-Module B
-```
-
-Forbidden:
-
-```text
-Detection
-  ↓
-Telemetry PostgresRepository Implementation
-```
-
-và:
-
-```text
-Detector
-  ↓
-Firewall
-```
+- Controller lưu cấu hình LB theo từng project tại `projects.lb_config` (JSONB) và vai trò từng node tại `nodes.lb_role` (`standalone` | `lb_backend`), `lb_backend_port`, `lb_health_path`.
+- Khi project bật LB hoặc thay đổi node/algorithm/backend state, `ProjectLBCoordinator` đẩy cấu hình trực tiếp xuống `sentinelx_lb` qua các endpoint `/lb/admin/*` có xác thực token `SENTINELX_LB_ADMIN_TOKEN`.
+- Trạng thái định tuyến tách bạch: **sức khỏe thực (`is_healthy`)** do LB tự probe `/health`, và **bật/tắt quản trị (`admin_enabled`)** do Controller/Dashboard điều khiển (Drain thủ công).
 
 ---
 
-## 6. Agent Architecture
-
-```text
-Linux Managed Node
-
-├── Customer Workload / Service
-│
-└── SentinelX Agent
-    ├── Identity Manager
-    ├── Enrollment
-    ├── Heartbeat
-    ├── Resource Collector
-    ├── Network Collector
-    ├── Network Aggregator
-    ├── Telemetry Batcher
-    ├── Retry / Buffer
-    ├── Controller Client
-    ├── Command Processor
-    ├── Defense Executor
-    └── Recovery Executor
-```
-
-Agent:
-- chạy độc lập với source code workload;
-- chủ động kết nối outbound tới Controller;
-- không cần Controller mở kết nối inbound trực tiếp vào Agent cho telemetry;
-- giữ local execution boundary cho firewall/recovery.
-
----
-
-## 7. Agent → Controller Communication
-
-CORE sử dụng:
-
-```text
-Agent
-  ↓
-REST / JSON
-  ↓
-Controller
-```
-
-Telemetry được gửi theo batch.
-
-Lý do:
-- đơn giản;
-- dễ debug;
-- phù hợp multi-host;
-- không yêu cầu Agent expose telemetry server;
-- hoạt động tốt qua NAT/firewall hơn pull model;
-- đủ cho 2–3 node PBL.
-
-Agent Controller URL phải configurable.
-
-Ví dụ multi-host:
-
-```text
-Agent B
-192.168.1.20
-    │
-    │ HTTP
-    ▼
-Controller A
-192.168.1.10:8000
-```
-
----
-
-## 8. Controller → Dashboard
-
-Dùng:
-
-- REST cho initial data/history/CRUD;
-- WebSocket cho realtime updates.
-
-```text
-Dashboard
-   │
-   ├──── REST ────────► Controller
-   │
-   ◄── WebSocket ─────┤
-```
-
-Dashboard là management interface, không phải lõi kỹ thuật của đề tài.
-
----
-
-## 9. Event Architecture
-
-Target pipeline:
-
-```text
-MetricSample / NetworkFeature
-          ↓
-Detector
-          ↓
-DetectionEvent
-          ↓
-PolicyEngine
-          ↓
-DefenseAction
-          ↓
-DefenseCoordinator
-          ↓
-Agent Command
-          ↓
-DefenseExecutor
-          ↓
-ActionResult
-          ↓
-RecoveryEvent
-```
-
-Nguyên tắc:
-
-> Detector phát hiện và phát event. Detector không trực tiếp thực thi firewall hoặc restart service.
-
----
-
-## 10. Control Plane, Node Plane và Traffic Plane
-
-### Control Plane
-- Controller
-- PostgreSQL
-- Dashboard
-- detection coordination
-- policy
-- incident
-- defense coordination
-- recovery coordination
-
-### Node / Execution Plane
-- SentinelX Agent
-- Linux OS
-- process/service
-- telemetry
-- network observation
-- local nftables
-- local recovery execution
-
-### Traffic Plane
-- SentinelX Load Balancer
-- backend pool
-- HTTP forwarding
-- health checks
-- routing state
-
----
-
-## 11. Load Balancer Architecture
-
-CORE Load Balancer là **custom HTTP reverse proxy**, runtime/service riêng.
-
-```text
-Client
-  ↓
-HTTP Listener
-  ↓
-Request Handler
-  ↓
-Backend Selector
-  ├── Round Robin
-  └── Least In-Flight
-  ↓
-Proxy Client
-  ↓
-Remote Backend
-```
-
-Các component:
-
-```text
-sentinelx_lb/
-├── proxy/
-├── algorithms/
-├── registry/
-├── health/
-└── admin/
-```
-
-Backend address không được hard-code.
-
-Ví dụ:
-
-```text
-backend01 = 192.168.1.20:9000
-backend02 = 192.168.1.30:9000
-```
-
----
-
-## 12. Health and Routing State
-
-Không trộn health state với routing state.
-
-### Health State
-- HEALTHY
-- SUSPECT
-- UNHEALTHY
-- RECOVERING
-
-### Routing State
-- ENABLED
-- EJECTED
-- DRAINING
-
-Flow:
-
-```text
-HEALTHY
-  ↓ failures
-SUSPECT
-  ↓ failure threshold
-UNHEALTHY
-  ↓
-EJECTED
-  ↓ successful probes
-RECOVERING
-  ↓ success threshold
-HEALTHY + ENABLED
-```
-
----
-
-## 13. Network Collection Boundary
-
-CORE target:
-
-```text
-Packet Observation
-      ↓
-Scapy / libpcap
-      ↓
-BPF/filter when appropriate
-      ↓
-Sliding Window Aggregation
-      ↓
-NetworkFeature
-      ↓
-Controller
-```
-
-Không gửi/lưu raw packet payload hàng loạt vào PostgreSQL.
-
-Ưu tiên aggregated network feature phục vụ:
-- Port Scan;
-- SYN rate;
-- connection anomalies;
-- flow statistics.
-
----
-
-## 14. Defense Boundary
-
-Quyết định kiến trúc:
-
-> **Controller decides — Agent executes.**
-
-```text
-DetectionEvent
-      ↓
-PolicyEngine
-      ↓
-DefenseAction
-      ↓
-Controller persists/authorizes action
-      ↓
-Agent receives command
-      ↓
-Agent performs local safety validation
-      ↓
-nftables / local executor
-      ↓
-ActionResult
-      ↓
-Controller audit
-```
-
-Controller không SSH vào node để sửa firewall.
-
----
-
-## 15. Storage Boundary
-
-CORE sử dụng PostgreSQL.
-
-Nhóm dữ liệu:
-
-### Persistent Domain Records
-- projects;
-- nodes;
-- agents;
-- incidents;
-- policies;
-- defense actions;
-- whitelist;
-- block history;
-- LB pools/backends.
-
-### Telemetry
-- metric samples;
-- network features;
-- health-check results.
-
-CORE không yêu cầu specialized TSDB.
-
----
-
-## 16. PBL Development Architecture
-
-Docker Compose được dùng để xây môi trường tái lập:
-
-```text
-Developer Host
-
-├── Controller
-├── PostgreSQL
-├── Dashboard
-├── SentinelX LB
-├── Backend01
-├── Backend02
-├── Backend03
-├── Traffic Generator
-└── Attack Simulator
-```
-
-Đây là development/integration lab, không phải giới hạn kiến trúc.
-
----
-
-## 17. PBL Multi-Host Architecture
-
-Final architecture phải chứng minh được deployment qua IP network.
-
-Tối thiểu:
-
-```text
-Machine A
-Controller + Dashboard + LB
-
-        │
-        │ LAN
-        ▼
-
-Machine B
-Backend + Agent
-```
-
-Khuyến nghị:
-
-```text
-Machine A
-Controller + Dashboard + LB
-
-       ┌───────────────┐
-       │               │
-       ▼               ▼
-
-Machine B          Machine C
-Backend01          Backend02
-Agent01            Agent02
-```
-
-Không cần production cloud deployment để chứng minh multi-host; LAN là đủ cho PBL network demonstration.
-
----
-
-## 18. Phase 2 Boundary
-
-Không đưa vào CORE trước khi baseline hoàn thành:
-
-- Isolation Forest;
-- Adaptive Load Balancing;
-- advanced EWMA/Z-score;
-- eBPF;
-- tc;
-- advanced cgroups;
-- specialized TSDB;
-- Microservices;
-- distributed Controller;
-- HA architecture.
-
----
-
-## 19. SaaS Multi-Tenancy Architecture Evolution (Phase 2 / M9)
-
-SentinelX được thiết kế nền tảng (Foundation) với tầm nhìn phát triển thành nền tảng SaaS (Software-as-a-Service) cho các khách hàng/doanh nghiệp thuê bao quản trị hạ tầng server Linux:
-
-```text
-               SaaS Customers / Organizations
-                ┌─────────────────────────┐
-                │ Tenant A (Workspace A)  │
-                │ Tenant B (Workspace B)  │
-                └────────────┬────────────┘
-                             │ (HTTPS / REST / WS)
-                             ▼
-                ┌─────────────────────────┐
-                │  SentinelX Controller   │
-                │  - Auth & RBAC (M9)     │
-                │  - Projects (Tenancy)   │
-                │  - Ingestion & Pipeline │
-                └────────────┬────────────┘
-                             │
-     ┌───────────────────────┴───────────────────────┐
-     ▼                                               ▼
-Tenant A Servers                               Tenant B Servers
-[Agent A1] [Agent A2]                          [Agent B1] [Agent B2]
-```
-
-### 19.1. Đơn vị cách ly khách hàng (Tenant Boundary)
-- Module **`projects`** đóng vai trò là Không gian làm việc (Workspace/Tenant boundary).
-- Mọi tài nguyên hạ tầng (`nodes`), mẫu giám sát (`telemetry`), vụ việc an ninh (`incidents`) và luật tường lửa (`defense_rules`) đều được gắn chặt với `project_id`.
-- Dữ liệu giữa các khách hàng được cách ly triệt để theo cấp độ hàng (Row-Level Multi-Tenancy via `project_id`).
-
-### 19.2. Quy trình Agent Enrollment trong mô hình SaaS
-1. Khách hàng đăng nhập vào Dashboard, tạo một Node mới trong Workspace của mình và nhận **Enrollment Token**.
-2. Trên server Linux của khách hàng, chạy lệnh:
-   ```bash
-   sentinelx-agent enroll --controller https://sentinelx.io --token <ENROLLMENT_TOKEN>
-   ```
-3. Controller xác thực token, gắn máy chủ đó vào đúng Tenant/Project của khách hàng và cấp định danh `agent_id` kèm chứng thực an toàn.
-
-### 19.3. Lộ trình triển khai 2 giai đoạn
-1. **Giai đoạn 1 (Foundation & Core - PBL4)**: Hoàn thành Modular Monolith, Multi-Host network, Agent daemon thực, Load balancer và Tự động kích hoạt nftables. Xác thực quản trị viên Admin ở F10.
-2. **Giai đoạn 2 (SaaS Extension - M9)**: Bổ sung đăng ký tài khoản tự phục vụ (Self-service Sign-up), mời thành viên vào Workspace, thanh toán và phân quyền RBAC (Owner, Admin, Operator, Viewer).
-
-## CORE reliability update (13/11/2026)
-
-Defense command protocol 2 dùng leased delivery trên PostgreSQL và durable local
-SQLite receipt journal trong Agent. Command worker độc lập heartbeat/telemetry;
-simulation/noop không được tính như thay đổi firewall thật. Policy cooldown/audit,
-detection state, incident và defense command nằm cùng transaction ingest. Recovery
-dùng owned unblock, retry budget, execution deadline và fresh quiet observations.
-
-SQLite không phải storage mới của Controller; PostgreSQL vẫn là core storage.
-Không thêm broker hoặc module SaaS M9. Cấu hình mới, migration 0010, diagram luồng
-bằng lời và kết quả nghiệm thu: [CORE hardening handover](CORE_HARDENING_HANDOVER.md).
+## 5. Dashboard & Realtime Reconciliation
+
+- 10 hash routes: `#projects`, `#overview`, `#hosts`, `#load-balancer`, `#metrics`, `#events`, `#incidents`, `#defense`, `#policies`, `#settings` (+ `AuthView`).
+- `useWebSocket.ts` mở `/api/v1/ws`, gửi `ping` mỗi 8 giây đo RTT, tự reconnect cố định sau `3000ms` khi rớt mạng.
+- `useInfrastructure.ts` xử lý trực tiếp sự kiện realtime (giới hạn `120` mẫu metric/node), và tự gọi REST reconciliation (nodes, incidents, defense actions, detection events) mỗi khi WebSocket kết nối lại.
+- Auth của Dashboard hiện là **demo client-side gate** (`localStorage`, tài khoản mặc định `admin@sentinelx.com` / `P@ssw0rd`). Server-side JWT/RBAC nằm ngoài phạm vi Core hiện tại.
