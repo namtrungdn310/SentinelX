@@ -71,7 +71,7 @@ def main() -> None:
 
         def do_POST(self) -> None:
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            now = datetime.now(timezone.utc).isoformat()
+            now = datetime.now(timezone.utc).isoformat()  # noqa: UP017
             status = 200
             response: dict[str, Any]
             if stats["offline"]:

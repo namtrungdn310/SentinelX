@@ -1,17 +1,43 @@
-# Disposable PostgreSQL and separate network namespaces. Never mount the host firewall.
+# Isolated E2E QA Compose Stack (disposable PostgreSQL + separate network namespaces).
+# Never binds host ports or mounts host firewall state.
 services:
   postgres:
-    extends:
-      file: ../m123/compose.acceptance.yaml
-      service: postgres
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: qa_test
+      POSTGRES_PASSWORD: qa_isolated_lab_only
+      POSTGRES_DB: qa_test
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U qa_test -d qa_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
   controller:
-    extends:
-      file: ../m123/compose.acceptance.yaml
-      service: controller
+    build:
+      context: ../..
+      dockerfile: deploy/core/Dockerfile
+      args:
+        INSTALL_NETWORK_CAPTURE: "1"
+    environment:
+      SENTINELX_DATABASE__URL: postgresql+asyncpg://qa_test:qa_isolated_lab_only@postgres:5432/qa_test
+      SENTINELX_SERVER__HOST: 0.0.0.0
+      SENTINELX_SERVER__PORT: 8000
+      SENTINELX_LOGGING__LEVEL: WARNING
+    command: ["sh", "-c", "uv run --frozen alembic upgrade head && exec uv run --frozen python -m sentinelx_controller.main"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "uv", "run", "--frozen", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/system/health', timeout=2)"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
   peer:
     build:
       context: ../..
-      dockerfile: deploy/m1/Dockerfile
+      dockerfile: deploy/core/Dockerfile
       args:
         INSTALL_NETWORK_CAPTURE: "1"
     cap_drop: [ALL]
@@ -19,15 +45,37 @@ services:
     environment:
       CORE_PROBE_TARGET: http://agent-check:9088/
     entrypoint: [/app/.venv/bin/python, -m, tests.core_peer]
-  agent-check:
-    extends:
-      file: ../m123/compose.acceptance.yaml
-      service: agent-check
+
+  observer:
+    build:
+      context: ../..
+      dockerfile: deploy/core/Dockerfile
+      args:
+        INSTALL_NETWORK_CAPTURE: "1"
+    cap_drop: [ALL]
+    user: "10001:10001"
     environment:
+      CORE_PROBE_TARGET: http://peer:8089/probe
+      CORE_PROBE_RELAY: "1"
+    entrypoint: [/app/.venv/bin/python, -m, tests.core_peer]
+
+  agent-check:
+    build:
+      context: ../..
+      dockerfile: deploy/core/Dockerfile
+      args:
+        INSTALL_NETWORK_CAPTURE: "1"
+    environment:
+      SENTINELX_M1_CONTROLLER_URL: http://controller:8000
+      SENTINELX_M3_CONTROLLER_URL: http://controller:8000
       SENTINELX_CORE_CONTROLLER_URL: http://controller:8000
       SENTINELX_CORE_PEER_URL: http://observer:8089
-      SENTINELX_CORE_POSTGRES_URL: postgresql+asyncpg://m1_test:m1_isolated_lab_only@postgres:5432/m1_test
+      SENTINELX_CORE_POSTGRES_URL: postgresql+asyncpg://qa_test:qa_isolated_lab_only@postgres:5432/qa_test
+      SENTINELX_MIGRATION_TEST_URL: postgresql+asyncpg://qa_test:qa_isolated_lab_only@postgres:5432/qa_test
+      PGSSLMODE: disable
     depends_on:
+      controller:
+        condition: service_healthy
       peer:
         condition: service_started
       observer:
@@ -45,10 +93,39 @@ services:
       - /app/.venv/bin/python
       - -m
       - pytest
-    command: [tests/e2e/test_core_live.py, tests/e2e/test_core_postgres.py, -v, -p, "no:cacheprovider", "--basetemp=/tmp/sentinelx-core-qa"]
-  observer:
-    extends:
-      service: peer
+    command:
+      - tests/e2e/test_m1_live.py
+      - tests/e2e/test_m3_live.py
+      - tests/e2e/test_m123_migrations.py
+      - tests/e2e/test_core_live.py
+      - tests/e2e/test_core_postgres.py
+      - -v
+      - -p
+      - no:cacheprovider
+      - --basetemp=/tmp/sentinelx-core-qa
+
+  capture-check:
+    build:
+      context: ../..
+      dockerfile: deploy/core/Dockerfile
+      args:
+        INSTALL_NETWORK_CAPTURE: "1"
     environment:
-      CORE_PROBE_TARGET: http://peer:8089/probe
-      CORE_PROBE_RELAY: "1"
+      SENTINELX_M2_CONTROLLER_URL: http://controller:8000
+    depends_on:
+      controller:
+        condition: service_healthy
+    cap_drop: [ALL]
+    cap_add: [NET_RAW, SETUID, SETGID, SETPCAP]
+    entrypoint:
+      - setpriv
+      - --reuid=10001
+      - --regid=10001
+      - --clear-groups
+      - --inh-caps=+net_raw
+      - --ambient-caps=+net_raw
+      - --bounding-set=-all,+net_raw
+      - /app/.venv/bin/python
+      - -m
+      - pytest
+    command: [tests/e2e/test_m2_live.py, -v, -p, "no:cacheprovider", "--basetemp=/tmp/sentinelx-m2-qa"]

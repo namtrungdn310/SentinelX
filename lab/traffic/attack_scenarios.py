@@ -53,7 +53,10 @@ async def simulate_normal_traffic(target: str, rate: float = 2.0) -> None:
 
 async def simulate_http_flood(target: str, concurrency: int = 30, duration: int = 15) -> None:
     """Send high-frequency HTTP request flood to trigger DDoS / traffic spike detection."""
-    print(f"[!] Launching HTTP Flood against {target} with concurrency {concurrency} for {duration}s...")
+    print(
+        f"[!] Launching HTTP Flood against {target} "
+        f"with concurrency {concurrency} for {duration}s..."
+    )
     stop_time = time.time() + duration
     total_sent = 0
 
@@ -188,7 +191,9 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8080, help="Destination port for L4 tests")
     parser.add_argument("--start-port", type=int, default=8000, help="Start port for port-scan")
     parser.add_argument("--end-port", type=int, default=8050, help="End port for port-scan")
-    parser.add_argument("--rate", type=float, default=2.0, help="Request rate (req/s) for normal mode")
+    parser.add_argument(
+        "--rate", type=float, default=2.0, help="Request rate (req/s) for normal mode"
+    )
     parser.add_argument("--concurrency", type=int, default=30, help="Concurrency level for flood")
     parser.add_argument("--duration", type=int, default=15, help="Duration in seconds")
     parser.add_argument("--mb", type=int, default=256, help="Memory to allocate (MB)")
@@ -198,7 +203,11 @@ def main() -> None:
     if args.mode == "normal":
         asyncio.run(simulate_normal_traffic(args.target, rate=args.rate))
     elif args.mode == "flood":
-        asyncio.run(simulate_http_flood(args.target, concurrency=args.concurrency, duration=args.duration))
+        asyncio.run(
+            simulate_http_flood(
+                args.target, concurrency=args.concurrency, duration=args.duration
+            )
+        )
     elif args.mode == "cpu-stress":
         trigger_backend_cpu_stress(args.target, duration=args.duration)
     elif args.mode == "memory-stress":

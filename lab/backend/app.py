@@ -10,7 +10,7 @@ import asyncio
 import os
 import socket
 import time
-from typing import Any
+
 from aiohttp import web
 
 HOSTNAME = socket.gethostname()

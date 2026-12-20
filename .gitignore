@@ -69,3 +69,6 @@ Thumbs.db
 node_modules/
 dashboard/dist/
 *.tsbuildinfo
+
+# Local scratch & generated outputs
+output/
