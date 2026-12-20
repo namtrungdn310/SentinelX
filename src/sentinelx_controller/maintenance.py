@@ -89,14 +89,18 @@ async def run_supervisor_tick(
             realtime_hub=hub,
             publisher=publisher,
             safety=settings.safety,
+            policy_service=policy_service,
+            detection_service=detection_service,
         )
         defense_service.attach_recovery_handler(recovery_service.handle_unblock_ack)
 
+        expired_cmds = await defense_service.expire_overdue_commands()
         reverted = await recovery_service.scan_and_revert_expired_actions()
         offline_nodes = await node_service.sweep_stale_offline_nodes()
 
     await bg_tasks()
     return {
+        "expired_commands": len(expired_cmds),
         "reverted_actions": len(reverted),
         "offline_nodes": len(offline_nodes),
     }

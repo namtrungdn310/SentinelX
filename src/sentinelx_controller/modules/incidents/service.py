@@ -325,8 +325,8 @@ class IncidentService:
 
             is_new = True
             first_event = events[0]
-            title = _expected_title(first_event)
             peak_event = max(events, key=lambda e: SEVERITY_WEIGHT[e.severity.value])
+            title = _expected_title(peak_event)
             latest_batch_event = max(events, key=lambda e: e.detected_at)
             batch_span = ensure_utc(latest_batch_event.detected_at) - ensure_utc(
                 first_event.detected_at
@@ -652,6 +652,16 @@ class IncidentService:
                     status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
                     detail="Invalid node UUID format",
                 ) from err
+
+        if start_time is not None:
+            start_time = ensure_utc(start_time)
+        if end_time is not None:
+            end_time = ensure_utc(end_time)
+        if start_time is not None and end_time is not None and start_time > end_time:
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="start_time must not be after end_time",
+            )
 
         total, models = await self._repo.query_incidents(
             project_id=project_uuid,

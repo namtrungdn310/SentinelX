@@ -25,10 +25,6 @@ class LocalSafetyValidator:
         self, protected_cidrs: list[str] | None = None, max_block_seconds: int = 86400
     ) -> None:
         self._max_block_seconds = max_block_seconds
-        self._loopback_networks = [
-            ipaddress.ip_network("127.0.0.0/8"),
-            ipaddress.ip_network("::1/128"),
-        ]
         self._custom_protected: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
         if protected_cidrs:
             for cidr in protected_cidrs:
@@ -69,7 +65,7 @@ class LocalSafetyValidator:
             if command.created_at.tzinfo is None
             else command.created_at
         )
-        if command.expires_at <= now or created > now + timedelta(seconds=30):
+        if command.expires_at <= now or created > now + timedelta(seconds=300):
             return False, "Command expired or creation timestamp is in the future"
         if (command.expires_at - created).total_seconds() > 3600:
             return False, "Command lifetime exceeds local safety limit"
@@ -121,18 +117,8 @@ class LocalSafetyValidator:
                     "cannot be restarted",
                 )
             return True, None
-        # 1. Action type validation
-        allowed_actions = {a.value for a in PolicyActionType}
-        if command.action_type not in allowed_actions:
-            return False, f"Action type '{command.action_type}' is not supported"
 
-        if (
-            command.action_type == PolicyActionType.UNBLOCK_IP_NFTABLES.value
-            and not command.target_ip
-        ):
-            return False, "Target IP is required for UNBLOCK_IP_NFTABLES"
-
-        # 2. Target IP validation (if command specifies a target IP)
+        # Target IP validation (if command specifies a target IP)
         if command.target_ip:
             try:
                 target_obj = ipaddress.ip_address(command.target_ip)

@@ -195,6 +195,18 @@ class HeartbeatResponse(SentinelXBaseModel):
         le=3600.0,
         description="Configured telemetry collection interval pushed from Controller profile",
     )
+    network_window_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        le=300,
+        description="Configured network sliding window length pushed from Controller profile",
+    )
+    network_step_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        le=300,
+        description="Configured network sliding window step pushed from Controller profile",
+    )
     commands: list[AgentCommandContract] = Field(
         default_factory=list,
         description="Pending defense commands to be executed by this agent",

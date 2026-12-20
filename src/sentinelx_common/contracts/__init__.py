@@ -66,7 +66,6 @@ from sentinelx_common.contracts.recovery import (
     ManualRevertRequest,
     RecoveryActionListResponse,
     RecoveryActionResponse,
-    RecoveryActionType,
     RecoveryReason,
     RecoveryStatus,
 )
@@ -129,7 +128,6 @@ __all__ = [
     "RealtimeMetricPayload",
     "RecoveryActionListResponse",
     "RecoveryActionResponse",
-    "RecoveryActionType",
     "RecoveryReason",
     "RecoveryStatus",
     "ResourceAnomalyDetail",

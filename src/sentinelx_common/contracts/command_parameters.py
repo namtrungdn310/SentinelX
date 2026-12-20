@@ -33,10 +33,12 @@ MAX_BLOCK_SECONDS = 86400
 
 
 def is_protected_system_service(service_name: str) -> bool:
-    """Return True if service_name refers to a core OS or control-plane daemon."""
+    """Return True if service_name refers to a core OS, user session, or control-plane daemon."""
     clean = service_name.strip().lower()
     if clean.endswith(".service"):
         clean = clean[:-8]
+    if clean.startswith("user@") or clean.startswith("session-"):
+        return True
     return clean in PROTECTED_SYSTEM_SERVICES
 
 

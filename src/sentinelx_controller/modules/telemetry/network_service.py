@@ -12,6 +12,7 @@ from sentinelx_common.contracts.network import (
 )
 from sentinelx_common.contracts.policy import PolicyActionType
 from sentinelx_common.contracts.realtime import RealtimeMessage
+from sentinelx_common.utils.network import extract_unicast_ip_cidr
 from sentinelx_controller.infrastructure.realtime.hub import RealtimeHub
 from sentinelx_controller.infrastructure.realtime.publisher import CommittedPublisher
 from sentinelx_controller.modules.defense.service import DefenseService
@@ -19,6 +20,7 @@ from sentinelx_controller.modules.detection.service import DetectionService
 from sentinelx_controller.modules.incidents.service import IncidentService
 from sentinelx_controller.modules.nodes.service import NodeService
 from sentinelx_controller.modules.policy.service import PolicyService
+from sentinelx_controller.modules.projects.service import ProjectService
 from sentinelx_controller.modules.telemetry.network_repository import NetworkRepository
 
 
@@ -33,6 +35,9 @@ class NetworkTelemetryService:
         incident_service: IncidentService | None = None,
         policy_service: PolicyService | None = None,
         defense_service: DefenseService | None = None,
+        project_service: ProjectService | None = None,
+        controller_ip: str | None = None,
+        default_lb_cidr: str | None = None,
     ) -> None:
         self._repository = repository
         self._nodes = nodes
@@ -42,6 +47,9 @@ class NetworkTelemetryService:
         self._incident_service = incident_service
         self._policy_service = policy_service
         self._defense_service = defense_service
+        self._project_service = project_service
+        self._controller_ip = controller_ip
+        self._default_lb_cidr = default_lb_cidr
 
     async def ingest(self, request: NetworkBatchRequest) -> NetworkBatchResponse:
         if not await self._nodes.verify_agent(str(request.node_id), str(request.agent_id)):
@@ -67,13 +75,20 @@ class NetworkTelemetryService:
 
             # Evaluate network attack detection (Milestone M4)
             if self._detection_service is not None:
+                node_resp = await self._nodes.get_node(str(request.node_id))
+                raw_settings = (node_resp.agent_capabilities or {}).get("settings")
+                active_profile = (
+                    str(raw_settings.get("active_profile"))
+                    if isinstance(raw_settings, dict) and raw_settings.get("active_profile")
+                    else None
+                )
                 events = await self._detection_service.evaluate_network_windows(
                     node_id=request.node_id,
                     windows=saved,
+                    profile=active_profile,
                 )
                 # Correlate events into Incidents and evaluate Defense Policies (Milestone M5)
                 if events and self._incident_service is not None:
-                    node_resp = await self._nodes.get_node(str(request.node_id))
                     project_uuid = UUID(node_resp.project_id)
                     correlated = await self._incident_service.correlate_events(
                         project_id=project_uuid,
@@ -81,11 +96,26 @@ class NetworkTelemetryService:
                         events=events,
                     )
                     if self._policy_service is not None:
+                        extra_protected = [
+                            c
+                            for c in (
+                                extract_unicast_ip_cidr(node_resp.ip_address),
+                                self._default_lb_cidr,
+                            )
+                            if c
+                        ]
+                        if self._project_service is not None:
+                            proj = await self._project_service.get_project(node_resp.project_id)
+                            proj_lb = extract_unicast_ip_cidr(proj.load_balancer.lb_url)
+                            if proj_lb and proj_lb not in extra_protected:
+                                extra_protected.append(proj_lb)
                         for inc, ev_list in correlated:
                             for ev in ev_list:
                                 res = await self._policy_service.evaluate_event(
                                     project_id=project_uuid,
                                     event=ev,
+                                    controller_ip=self._controller_ip,
+                                    extra_protected_cidrs=extra_protected,
                                 )
                                 # Automated defense execution pipeline (Milestone M6)
                                 if (

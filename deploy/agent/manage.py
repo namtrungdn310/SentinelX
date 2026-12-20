@@ -5,6 +5,7 @@ Run from a trusted extracted bundle. Does not download or execute installer scri
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -237,12 +238,57 @@ def release_at(layout: Layout, link: str) -> Path | None:
     return target
 
 
+def validate_interface_name(iface: str | None) -> str | None:
+    if iface is None:
+        return None
+    cleaned = iface.strip()
+    if not cleaned:
+        return None
+    if not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,15}", cleaned):
+        raise ValueError("Network interface name must be 1-15 safe Linux interface characters")
+    return cleaned
+
+
+def build_protected_cidrs(
+    controller_url: str | None,
+    extra_cidrs: list[str] | None = None,
+    existing_cidrs: list[str] | None = None,
+) -> list[str]:
+    result: list[str] = []
+    seeds = [*(existing_cidrs or []), "127.0.0.0/8", "::1/128"]
+    if controller_url:
+        host = urlsplit(controller_url).hostname
+        if host:
+            try:
+                ip_obj = ipaddress.ip_address(host)
+                prefix = 32 if ip_obj.version == 4 else 128
+                seeds.append(f"{ip_obj}/{prefix}")
+            except ValueError:
+                pass
+    for raw in [*seeds, *(extra_cidrs or [])]:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        net = str(ipaddress.ip_network(cleaned, strict=False))
+        if net not in result:
+            result.append(net)
+    return result
+
+
 def install(layout: Layout, args: argparse.Namespace) -> None:
     for command in ("systemctl", "systemd-analyze", "runuser", "useradd"):
         if shutil.which(command) is None:
             raise ValueError(f"Required Linux command is missing: {command}")
     if not Path("/run/systemd/system").is_dir():
         raise ValueError("A running systemd host is required")
+    enable_capture = bool(getattr(args, "enable_capture", False))
+    enable_defense = bool(getattr(args, "enable_defense", False))
+    iface = validate_interface_name(getattr(args, "network_interface", None))
+    extra_cidrs: list[str] | None = getattr(args, "protected_cidrs", None)
+    if extra_cidrs:
+        build_protected_cidrs(None, extra_cidrs)
+    if enable_defense and shutil.which("nft") is None:
+        raise ValueError("Install nftables before enabling defense permissions")
     bundle = args.bundle.resolve()
     manifest = verify_bundle(bundle)
     fresh = not layout.marker.exists()
@@ -280,18 +326,55 @@ def install(layout: Layout, args: argparse.Namespace) -> None:
         os.chown(layout.config, 0, gid)
         layout.state.mkdir(mode=0o700, parents=True)
         os.chown(layout.state, uid, gid)
+        agent_section: dict[str, Any] = {
+            "node_id": node_id,
+            "telemetry_collector_type": "real",
+            "telemetry_interval_seconds": 5,
+            "telemetry_batch_size": 5,
+            "telemetry_disk_path": "/",
+            "identity_path": str(layout.state / "identity.json"),
+            "network_capture_enabled": enable_capture,
+            "defense_executor_type": "nftables" if enable_defense else "simulated",
+            "protected_cidrs": build_protected_cidrs(args.controller_url, extra_cidrs),
+        }
+        if iface:
+            agent_section["network_interface"] = iface
         config = {
             "controller": {"url": args.controller_url.rstrip("/")},
-            "agent": {
-                "node_id": node_id,
-                "telemetry_collector_type": "real",
-                "telemetry_interval_seconds": 5,
-                "telemetry_batch_size": 5,
-                "telemetry_disk_path": "/",
-                "identity_path": str(layout.state / "identity.json"),
-            },
+            "agent": agent_section,
         }
         atomic_write(layout.config / "agent.yaml", json.dumps(config, indent=2) + "\n", 0o640, gid)
+    elif enable_capture or iface or enable_defense or extra_cidrs:
+        cfg_path = layout.config / "agent.yaml"
+        if cfg_path.is_file() and not cfg_path.is_symlink():
+            try:
+                existing_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except ValueError:
+                existing_cfg = None
+            if isinstance(existing_cfg, dict) and isinstance(existing_cfg.get("agent"), dict):
+                agent_cfg = existing_cfg["agent"]
+                ctrl_url = (
+                    existing_cfg.get("controller", {}).get("url")
+                    if isinstance(existing_cfg.get("controller"), dict)
+                    else None
+                )
+                if enable_capture:
+                    agent_cfg["network_capture_enabled"] = True
+                if iface:
+                    agent_cfg["network_interface"] = iface
+                if enable_defense:
+                    agent_cfg["defense_executor_type"] = "nftables"
+                existing_list = (
+                    [str(item) for item in agent_cfg.get("protected_cidrs", [])]
+                    if isinstance(agent_cfg.get("protected_cidrs"), list)
+                    else None
+                )
+                agent_cfg["protected_cidrs"] = build_protected_cidrs(
+                    ctrl_url if isinstance(ctrl_url, str) else None,
+                    extra_cidrs,
+                    existing_list,
+                )
+                atomic_write(cfg_path, json.dumps(existing_cfg, indent=2) + "\n", 0o640, gid)
     releases = layout.prefix / "releases"
     releases.mkdir(mode=0o755, exist_ok=True)
     release = releases / manifest["release"]
@@ -348,10 +431,18 @@ def install(layout: Layout, args: argparse.Namespace) -> None:
     try:
         switch(layout, release)
         atomic_write(layout.unit, unit, 0o644)
+        if enable_capture:
+            capture_permissions(layout, True)
+        if enable_defense:
+            defense_permissions(layout, True)
         execute(["systemd-analyze", "verify", str(layout.unit)])
         local_command(layout, ["check", "--allow-unenrolled"])
         if args.token_file:
-            enroll_installation(layout, args.token_file)
+            enroll_installation(
+                layout,
+                args.token_file,
+                force=bool(getattr(args, "force_enroll", False)),
+            )
         execute(["systemctl", "daemon-reload"])
         if not args.no_start:
             local_command(layout, ["check"])
@@ -371,7 +462,12 @@ def install(layout: Layout, args: argparse.Namespace) -> None:
     print(f"Installed {manifest['release']}; config and identity kept outside the release.")
 
 
-def enroll_installation(layout: Layout, token_file: Path | None) -> None:
+def enroll_installation(
+    layout: Layout,
+    token_file: Path | None,
+    *,
+    force: bool = False,
+) -> None:
     managed(layout)
     if token_file:
         if token_file.is_symlink() or token_file.stat().st_mode & 0o077:
@@ -383,7 +479,10 @@ def enroll_installation(layout: Layout, token_file: Path | None) -> None:
         token = getpass.getpass("Enrollment token: ")
     if not token.strip() or len(token) > 4096:
         raise ValueError("Enrollment token is empty or too long")
-    local_command(layout, ["enroll", "--token-stdin"], token=token)
+    enroll_args = ["enroll", "--token-stdin"]
+    if force:
+        enroll_args.append("--force")
+    local_command(layout, enroll_args, token=token)
 
 
 def main() -> int:
@@ -397,9 +496,15 @@ def main() -> int:
         command.add_argument("--controller-url")
         command.add_argument("--node-id")
         command.add_argument("--token-file", type=Path)
+        command.add_argument("--force-enroll", action="store_true")
+        command.add_argument("--enable-capture", action="store_true")
+        command.add_argument("--network-interface")
+        command.add_argument("--enable-defense", action="store_true")
+        command.add_argument("--protected-cidr", action="append", dest="protected_cidrs")
         command.add_argument("--no-start", action="store_true")
     registration = sub.add_parser("enroll")
     registration.add_argument("--token-file", type=Path)
+    registration.add_argument("--force", action="store_true")
     capture = sub.add_parser("capture-permissions", help="Opt in/out of CAP_NET_RAW for M2")
     capture_choice = capture.add_mutually_exclusive_group(required=True)
     capture_choice.add_argument("--enable", action="store_true")
@@ -424,7 +529,7 @@ def main() -> int:
         else:
             managed(layout)
             if args.action == "enroll":
-                enroll_installation(layout, args.token_file)
+                enroll_installation(layout, args.token_file, force=bool(args.force))
             elif args.action == "check":
                 local_command(layout, ["check"])
             elif args.action == "status":

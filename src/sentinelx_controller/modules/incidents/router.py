@@ -1,44 +1,26 @@
 """REST API routes for Incidents module."""
 
+import uuid
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query, status
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, Depends, Query, status
 
 from sentinelx_common.contracts.incidents import (
     IncidentDetailResponse,
     IncidentListResponse,
     IncidentResponse,
+    IncidentStatus,
     IncidentUpdateRequest,
 )
-from sentinelx_controller.infrastructure.database.session import get_db_session
-from sentinelx_controller.infrastructure.realtime import get_realtime_hub
-from sentinelx_controller.infrastructure.realtime.hub import RealtimeHub
-from sentinelx_controller.infrastructure.realtime.publisher import CommittedPublisher
-from sentinelx_controller.modules.detection.router import get_detection_service
-from sentinelx_controller.modules.detection.service import DetectionService
-from sentinelx_controller.modules.incidents.repository import IncidentRepository
+from sentinelx_controller.modules.incidents.dependencies import get_incident_service
 from sentinelx_controller.modules.incidents.service import IncidentService
+from sentinelx_controller.modules.recovery.router import get_recovery_service
+from sentinelx_controller.modules.recovery.service import RecoveryService
+
+__all__ = ["get_incident_service", "router"]
 
 router = APIRouter(prefix="/incidents", tags=["incidents"])
-
-
-def get_incident_service(
-    background_tasks: BackgroundTasks,
-    session: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
-    realtime_hub: Annotated[RealtimeHub, Depends(get_realtime_hub)],
-    detection_service: Annotated[DetectionService, Depends(get_detection_service)],
-) -> IncidentService:
-    """Dependency injection for IncidentService."""
-    repo = IncidentRepository(session)
-    publisher = CommittedPublisher(background_tasks, realtime_hub)
-    return IncidentService(
-        repository=repo,
-        detection_service=detection_service,
-        realtime_hub=realtime_hub,
-        publisher=publisher,
-    )
 
 
 @router.get(
@@ -104,9 +86,13 @@ async def update_incident(
     incident_id: str,
     request: IncidentUpdateRequest,
     service: Annotated[IncidentService, Depends(get_incident_service)],
+    recovery_service: Annotated[RecoveryService, Depends(get_recovery_service)],
 ) -> IncidentResponse:
     """Update incident status (e.g. resolve or mark as false positive)."""
-    return await service.update_incident(incident_id, request)
+    updated = await service.update_incident(incident_id, request)
+    if request.status in (IncidentStatus.RESOLVED, IncidentStatus.FALSE_POSITIVE):
+        await recovery_service.revert_incident_actions(uuid.UUID(updated.id))
+    return updated
 
 
 @router.delete(

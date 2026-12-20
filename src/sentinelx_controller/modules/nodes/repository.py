@@ -4,11 +4,12 @@ import uuid
 from collections.abc import Sequence
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinelx_common.contracts.agents import EnrollmentStatus
 from sentinelx_common.contracts.nodes import NodeStatus
+from sentinelx_controller.infrastructure.database.locking import lock_node_transaction
 from sentinelx_controller.modules.nodes.models import AgentEnrollmentModel, NodeModel
 
 
@@ -17,6 +18,10 @@ class NodeRepository:
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def lock_node(self, node_id: uuid.UUID) -> None:
+        """Acquire advisory transaction lock on PostgreSQL for consistent per-node ordering."""
+        await lock_node_transaction(self._session, node_id)
 
     async def create(
         self,
@@ -119,6 +124,14 @@ class NodeRepository:
         """Persist updated node attributes."""
         await self._session.flush()
 
+    async def delete(self, node: NodeModel) -> None:
+        """Delete a Node and cascade dependent records safely in AsyncSession."""
+        await self._session.execute(
+            delete(AgentEnrollmentModel).where(AgentEnrollmentModel.node_id == node.id)
+        )
+        await self._session.execute(delete(NodeModel).where(NodeModel.id == node.id))
+        await self._session.flush()
+
 
 class AgentEnrollmentRepository:
     """Handle database operations for Agent enrollment tokens."""
@@ -185,6 +198,25 @@ class AgentEnrollmentRepository:
         record.enrolled_at = enrolled_at
         await self._session.flush()
         return record
+
+    async def revoke_previous_approved(
+        self,
+        node_id: uuid.UUID,
+        *,
+        keep_token_id: uuid.UUID,
+    ) -> int:
+        """Revoke older APPROVED agent credentials for a node upon re-enrollment."""
+        stmt = select(AgentEnrollmentModel).where(
+            AgentEnrollmentModel.node_id == node_id,
+            AgentEnrollmentModel.id != keep_token_id,
+            AgentEnrollmentModel.status == EnrollmentStatus.APPROVED.value,
+        )
+        rows = list((await self._session.execute(stmt)).scalars().all())
+        for row in rows:
+            row.status = EnrollmentStatus.REVOKED.value
+        if rows:
+            await self._session.flush()
+        return len(rows)
 
     async def mark_revoked(self, token_id: uuid.UUID) -> AgentEnrollmentModel | None:
         """Revoke an active enrollment token."""

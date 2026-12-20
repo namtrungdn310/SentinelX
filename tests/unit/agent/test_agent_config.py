@@ -97,15 +97,14 @@ def test_collector_yaml_and_environment_override(
 ) -> None:
     config = tmp_path / "agent.yaml"
     config.write_text(
-        "agent:\n  telemetry_collector_type: fake\n  telemetry_disk_path: /data\n"
+        "agent:\n  telemetry_collector_type: real\n  telemetry_disk_path: /data\n"
         "  telemetry_batch_size: 2\n",
         encoding="utf-8",
     )
     settings = AgentSettings.load(config)
-    assert settings.telemetry_collector_type == "fake"
+    assert settings.telemetry_collector_type == "real"
     assert settings.telemetry_disk_path == "/data"
     assert settings.telemetry_batch_size == 2
-    monkeypatch.setenv("SENTINELX_TELEMETRY_COLLECTOR_TYPE", "real")
     monkeypatch.setenv("SENTINELX_TELEMETRY_DISK_PATH", "/srv")
     overridden = AgentSettings.load(config)
     assert overridden.telemetry_collector_type == "real"

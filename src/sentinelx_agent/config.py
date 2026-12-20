@@ -69,9 +69,9 @@ class AgentSettings(BaseSettings):
         le=1000,
         description="Number of samples to batch before sending to Controller",
     )
-    telemetry_collector_type: Literal["real", "fake"] = Field(
+    telemetry_collector_type: Literal["real"] = Field(
         default="real",
-        description="Type of metric collector to use ('real' or 'fake')",
+        description="Type of metric collector to use ('real')",
     )
     telemetry_disk_path: str | None = Field(
         default=None,
@@ -185,26 +185,6 @@ class AgentSettings(BaseSettings):
                         for name in cls.model_fields:
                             if name in agent_section:
                                 yaml_data[name] = agent_section[name]
-                        if "node_id" in agent_section:
-                            yaml_data["node_id"] = agent_section["node_id"]
-                        if "heartbeat_interval_seconds" in agent_section:
-                            yaml_data["heartbeat_interval_seconds"] = agent_section[
-                                "heartbeat_interval_seconds"
-                            ]
-                        if "telemetry_interval_seconds" in agent_section:
-                            yaml_data["telemetry_interval_seconds"] = agent_section[
-                                "telemetry_interval_seconds"
-                            ]
-                        if "telemetry_batch_size" in agent_section:
-                            yaml_data["telemetry_batch_size"] = agent_section[
-                                "telemetry_batch_size"
-                            ]
-                        if "telemetry_collector_type" in agent_section:
-                            yaml_data["telemetry_collector_type"] = agent_section[
-                                "telemetry_collector_type"
-                            ]
-                        if "telemetry_disk_path" in agent_section:
-                            yaml_data["telemetry_disk_path"] = agent_section["telemetry_disk_path"]
                         if "identity_path" in agent_section:
                             yaml_data["identity_path"] = Path(agent_section["identity_path"])
 

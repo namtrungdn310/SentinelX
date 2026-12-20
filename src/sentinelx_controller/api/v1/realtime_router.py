@@ -1,5 +1,6 @@
 """WebSocket realtime endpoint and connection handling."""
 
+import asyncio
 import json
 import logging
 from datetime import UTC, datetime
@@ -28,7 +29,7 @@ async def websocket_realtime_endpoint(
             raw_text = await websocket.receive_text()
             try:
                 msg_dict = json.loads(raw_text)
-                event_name = msg_dict.get("event")
+                event_name = msg_dict.get("event") if isinstance(msg_dict, dict) else None
             except Exception:
                 event_name = raw_text.strip().lower()
 
@@ -38,11 +39,12 @@ async def websocket_realtime_endpoint(
                     data={},
                     timestamp=datetime.now(UTC),
                 )
-                await websocket.send_text(pong.model_dump_json())
+                await asyncio.wait_for(websocket.send_text(pong.model_dump_json()), timeout=2.0)
     except WebSocketDisconnect:
-        await hub.disconnect(websocket)
+        pass
     except Exception as err:
         logger.warning("WebSocket client encountered exception: %s", err)
+    finally:
         await hub.disconnect(websocket)
 
 

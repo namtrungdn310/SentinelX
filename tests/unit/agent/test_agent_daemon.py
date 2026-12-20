@@ -166,16 +166,6 @@ def test_daemon_initializes_real_collector_by_default() -> None:
     assert isinstance(daemon.collector, RealResourceCollector)
 
 
-def test_daemon_initializes_fake_collector_when_configured() -> None:
-    """Test daemon initializes FakeMetricGenerator when configured."""
-    from sentinelx_agent.collectors.fake import FakeMetricGenerator
-
-    settings = AgentSettings(telemetry_collector_type="fake")
-    mock_client = AsyncMock(spec=ControllerClient)
-    daemon = AgentDaemon(settings=settings, client=mock_client)
-    assert isinstance(daemon.collector, FakeMetricGenerator)
-
-
 @pytest.mark.asyncio
 async def test_collection_failure_and_send_retry_preserve_batch_order(tmp_path: Path) -> None:
     """A transient OS failure doesn't stop heartbeats or corrupt a retried batch."""

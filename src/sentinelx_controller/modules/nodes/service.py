@@ -40,10 +40,10 @@ from sentinelx_controller.modules.nodes.repository import (
 )
 from sentinelx_controller.modules.projects.service import ProjectService
 
-_PROFILE_CADENCE: dict[str, tuple[int, float]] = {
-    "balanced": (7, 5.0),
-    "high_sensitivity": (3, 2.0),
-    "resource_saving": (10, 10.0),
+_PROFILE_CADENCE: dict[str, tuple[int, float, int, int]] = {
+    "balanced": (7, 5.0, 10, 5),
+    "high_sensitivity": (3, 2.0, 6, 2),
+    "resource_saving": (10, 10.0, 20, 10),
 }
 _VALID_PROFILES: set[str] = set(_PROFILE_CADENCE)
 _STALE_HEARTBEAT_SECONDS = 60
@@ -133,6 +133,15 @@ class NodeService:
             lb_backend_port=request.lb_backend_port,
             lb_health_path=request.lb_health_path,
         )
+        proj_settings = await self._project_service.get_telemetry_settings(request.project_id)
+        if (
+            isinstance(proj_settings, dict)
+            and proj_settings.get("active_profile") in _VALID_PROFILES
+        ):
+            caps = dict(node.agent_capabilities or {})
+            caps["settings"] = dict(proj_settings)
+            node.agent_capabilities = caps
+            await self._node_repo.save(node)
         return self._to_response(node)
 
     async def update_node(
@@ -149,6 +158,7 @@ class NodeService:
                 detail="Invalid node UUID format",
             ) from err
 
+        await self._node_repo.lock_node(n_uuid)
         node = await self._node_repo.get_by_id(n_uuid)
         if node is None:
             raise HTTPException(
@@ -156,6 +166,18 @@ class NodeService:
                 detail=f"Node '{node_id_str}' not found",
             )
 
+        if request.ip_address is not None and request.ip_address != node.ip_address:
+            conflict = await self._node_repo.get_by_ip_in_project(
+                node.project_id, request.ip_address
+            )
+            if conflict is not None and conflict.id != node.id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Node with IP '{request.ip_address}' already registered in this project"
+                    ),
+                )
+            node.ip_address = request.ip_address
         if request.hostname is not None:
             node.hostname = request.hostname.strip()
         if request.os_info is not None:
@@ -169,6 +191,27 @@ class NodeService:
 
         await self._node_repo.save(node)
         return self._to_response(node)
+
+    async def delete_node(self, node_id_str: str) -> NodeResponse:
+        """Delete a registered node and return its last snapshot for LB pool sync."""
+        try:
+            n_uuid = uuid.UUID(node_id_str)
+        except ValueError as err:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid node UUID format",
+            ) from err
+
+        await self._node_repo.lock_node(n_uuid)
+        node = await self._node_repo.get_by_id(n_uuid)
+        if node is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Node '{node_id_str}' not found",
+            )
+        snapshot = self._to_response(node)
+        await self._node_repo.delete(node)
+        return snapshot
 
     async def get_node(self, node_id_str: str) -> NodeResponse:
         """Get node details by node ID."""
@@ -303,6 +346,7 @@ class NodeService:
                 detail="Invalid node UUID format",
             ) from err
 
+        await self._node_repo.lock_node(n_uuid)
         node = await self._node_repo.get_by_id(n_uuid)
         if node is None:
             raise HTTPException(
@@ -336,13 +380,14 @@ class NodeService:
                 detail="Enrollment token has expired",
             )
 
-        # Issue new Agent identity credential
+        # Issue new Agent identity credential and retire superseded approved credentials
         agent_id = uuid.uuid4()
         await repo.mark_approved(
             token_id=record.id,
             agent_id=agent_id,
             enrolled_at=now,
         )
+        await repo.revoke_previous_approved(n_uuid, keep_token_id=record.id)
 
         # Update node metadata reported by Agent
         await self._node_repo.update_agent_metadata(
@@ -351,6 +396,7 @@ class NodeService:
             hostname=request.hostname,
             os_info=request.os_info,
         )
+        await self._node_repo.record_heartbeat(node_id=n_uuid, last_seen_at=now)
         hw = self._sanitize_hardware(request.hardware_info)
         if hw is not None:
             caps = dict(node.agent_capabilities or {})
@@ -384,6 +430,7 @@ class NodeService:
                 detail="Invalid UUID format in heartbeat request",
             ) from err
 
+        await self._node_repo.lock_node(n_uuid)
         node = await self._node_repo.get_by_id(n_uuid)
         if node is None:
             raise HTTPException(
@@ -420,13 +467,19 @@ class NodeService:
             await self._broadcast_node_status(node, NodeStatus.ONLINE, timestamp=now)
 
         profile = saved_settings.get("active_profile") if isinstance(saved_settings, dict) else None
-        next_hb, telemetry_iv = _PROFILE_CADENCE.get(str(profile), (7, None))
+        cadence = _PROFILE_CADENCE.get(str(profile))
+        next_hb = cadence[0] if cadence is not None else 7
+        telemetry_iv = cadence[1] if cadence is not None else None
+        net_win = cadence[2] if cadence is not None else None
+        net_step = cadence[3] if cadence is not None else None
 
         return HeartbeatResponse(
             status="ok",
             received_at=now,
             next_interval_seconds=next_hb,
             telemetry_interval_seconds=telemetry_iv,
+            network_window_seconds=net_win,
+            network_step_seconds=net_step,
             commands=commands or [],
         )
 
@@ -443,13 +496,24 @@ class NodeService:
         }
 
     async def get_project_settings(self, project_id_str: str) -> ProjectSettingsResponse:
-        """Read persisted telemetry profile settings for a project from its nodes."""
+        """Read persisted telemetry profile settings for a project and its nodes."""
         await self._project_service.get_project(project_id_str)
         p_uuid = uuid.UUID(project_id_str)
         nodes = await self._node_repo.list_by_project(p_uuid)
         best_profile: TelemetryProfileType = "balanced"
         best_updated_at: datetime | None = None
         best_updated_by = "system"
+
+        proj_meta = await self._project_service.get_telemetry_settings(project_id_str)
+        if isinstance(proj_meta, dict) and proj_meta.get("active_profile") in _VALID_PROFILES:
+            best_profile = cast(TelemetryProfileType, proj_meta["active_profile"])
+            best_updated_by = str(proj_meta.get("updated_by") or "admin@sentinelx.com")
+            raw_proj_ts = proj_meta.get("updated_at")
+            if isinstance(raw_proj_ts, str):
+                try:
+                    best_updated_at = ensure_utc(datetime.fromisoformat(raw_proj_ts))
+                except ValueError:
+                    best_updated_at = None
 
         for node in nodes:
             caps = node.agent_capabilities or {}
@@ -485,7 +549,7 @@ class NodeService:
         project_id_str: str,
         request: ProjectSettingsUpdateRequest,
     ) -> ProjectSettingsResponse:
-        """Persist telemetry profile settings across all nodes in a project."""
+        """Persist telemetry profile settings on the project and across all its nodes."""
         await self._project_service.get_project(project_id_str)
         p_uuid = uuid.UUID(project_id_str)
         now = datetime.now(UTC)
@@ -494,8 +558,10 @@ class NodeService:
             now,
             request.updated_by,
         )
+        await self._project_service.save_telemetry_settings(project_id_str, settings_dict)
         nodes = await self._node_repo.list_by_project(p_uuid)
-        for node in nodes:
+        for node in sorted(nodes, key=lambda item: str(item.id)):
+            await self._node_repo.lock_node(node.id)
             caps = dict(node.agent_capabilities or {})
             caps["settings"] = settings_dict
             node.agent_capabilities = caps
@@ -522,6 +588,7 @@ class NodeService:
                 detail="Invalid node UUID format",
             ) from err
 
+        await self._node_repo.lock_node(n_uuid)
         node = await self._node_repo.get_by_id(n_uuid)
         if node is None:
             raise HTTPException(

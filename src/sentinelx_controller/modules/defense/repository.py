@@ -89,24 +89,6 @@ class DefenseRepository:
 
         return total, items
 
-    async def get_and_mark_pending_commands(
-        self,
-        node_id: uuid.UUID,
-        limit: int = 20,
-        lease_seconds: int = 30,
-        max_attempts: int = 5,
-        supported_actions: list[str] | None = None,
-    ) -> list[DefenseActionModel]:
-        """Claim pending/expired leases, bounded by command expiry and retry budget."""
-        claimed, _ = await self.claim_pending_commands(
-            node_id=node_id,
-            limit=limit,
-            lease_seconds=lease_seconds,
-            max_attempts=max_attempts,
-            supported_actions=supported_actions,
-        )
-        return claimed
-
     async def claim_pending_commands(
         self,
         node_id: uuid.UUID,
@@ -256,3 +238,77 @@ class DefenseRepository:
         )
         res = await self._session.execute(stmt)
         return (res.scalar_one() or 0) > 0
+
+    async def get_incident_actions(
+        self,
+        incident_id: uuid.UUID,
+    ) -> list[DefenseActionModel]:
+        """Return all non-unblock defense actions linked to an incident."""
+        stmt = (
+            select(DefenseActionModel)
+            .where(
+                DefenseActionModel.incident_id == incident_id,
+                DefenseActionModel.action_type != "UNBLOCK_IP_NFTABLES",
+            )
+            .order_by(DefenseActionModel.created_at.asc())
+        )
+        res = await self._session.execute(stmt)
+        return list(res.scalars().all())
+
+    async def expire_overdue_commands(
+        self,
+        *,
+        now: datetime | None = None,
+        limit: int = 100,
+    ) -> list[DefenseActionModel]:
+        """Expire PENDING/SENT commands whose TTL has passed (even on offline nodes)."""
+        current = now or datetime.now(UTC)
+        candidate_stmt = (
+            select(DefenseActionModel.id, DefenseActionModel.node_id)
+            .where(
+                DefenseActionModel.status.in_(
+                    [DefenseActionStatus.PENDING.value, DefenseActionStatus.SENT.value]
+                ),
+                DefenseActionModel.expires_at <= current,
+                or_(
+                    DefenseActionModel.leased_until.is_(None),
+                    DefenseActionModel.leased_until <= current,
+                ),
+            )
+            .order_by(DefenseActionModel.expires_at.asc())
+            .limit(limit)
+        )
+        candidates = list((await self._session.execute(candidate_stmt)).all())
+        if not candidates:
+            return []
+        expired: list[DefenseActionModel] = []
+        for node_id in sorted({row[1] for row in candidates}, key=str):
+            await self.lock_node(node_id)
+            rows = (
+                await self._session.execute(
+                    select(DefenseActionModel)
+                    .where(
+                        DefenseActionModel.node_id == node_id,
+                        DefenseActionModel.status.in_(
+                            [DefenseActionStatus.PENDING.value, DefenseActionStatus.SENT.value]
+                        ),
+                        DefenseActionModel.expires_at <= current,
+                        or_(
+                            DefenseActionModel.leased_until.is_(None),
+                            DefenseActionModel.leased_until <= current,
+                        ),
+                    )
+                    .with_for_update(skip_locked=True)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalars().all()
+            for action in rows:
+                action.status = DefenseActionStatus.EXPIRED.value
+                action.leased_until = None
+                action.error_message = (
+                    "Command expired before Agent acknowledgment; reconcile host state"
+                )
+                expired.append(action)
+        if expired:
+            await self._session.flush()
+        return expired

@@ -51,9 +51,14 @@ class RealResourceCollector:
             with open(f"/proc/{pid}/cgroup", encoding="utf-8") as f:
                 for line in f:
                     if ".service" in line:
-                        match = re.search(r"([a-zA-Z0-9_\-\.]+)\.service", line)
+                        match = re.search(r"([a-zA-Z0-9_\-\.@]+)\.service", line)
                         if match:
-                            return f"{match.group(1)}.service"
+                            unit_base = match.group(1)
+                            # Skip interactive user slice managers (e.g. user@1000.service)
+                            # so foreground SSH tools like stress-ng report their real process name.
+                            if unit_base == "user" or unit_base.startswith("user@"):
+                                continue
+                            return f"{unit_base}.service"
         except Exception:
             pass
         return None

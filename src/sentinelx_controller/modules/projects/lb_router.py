@@ -46,7 +46,7 @@ async def update_project(
     coordinator: Annotated[ProjectLBCoordinator, Depends(get_lb_coordinator)],
 ) -> ProjectResponse:
     updated = await project_service.update_project(project_id, request)
-    if updated.load_balancer.enabled:
+    if request.load_balancer is not None or updated.load_balancer.enabled:
         await coordinator.sync_project_lb(project_id)
     return updated
 

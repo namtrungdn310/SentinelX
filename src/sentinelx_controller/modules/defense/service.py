@@ -24,6 +24,7 @@ from sentinelx_common.contracts.defense import (
     ManualDefenseActionCreateRequest,
 )
 from sentinelx_common.contracts.realtime import RealtimeEventType, RealtimeMessage
+from sentinelx_common.utils.network import extract_unicast_ip_cidr
 from sentinelx_common.utils.time import ensure_utc
 from sentinelx_controller.config import CoreSafetySettings
 from sentinelx_controller.infrastructure.realtime.hub import RealtimeHub
@@ -32,6 +33,7 @@ from sentinelx_controller.modules.defense.models import DefenseActionModel
 from sentinelx_controller.modules.defense.repository import DefenseRepository
 from sentinelx_controller.modules.incidents.service import IncidentService
 from sentinelx_controller.modules.nodes.service import NodeService
+from sentinelx_controller.modules.projects.service import ProjectService
 
 if TYPE_CHECKING:
     from sentinelx_controller.modules.policy.service import PolicyService
@@ -55,6 +57,9 @@ class DefenseService:
         node_service: NodeService | None = None,
         policy_service: "PolicyService | None" = None,
         safety: CoreSafetySettings | None = None,
+        project_service: ProjectService | None = None,
+        controller_ip: str | None = None,
+        default_lb_cidr: str | None = None,
     ) -> None:
         self._repo = defense_repo
         self._realtime_hub = realtime_hub
@@ -64,6 +69,9 @@ class DefenseService:
         self._nodes = node_service
         self._policy_service = policy_service
         self._safety = safety or CoreSafetySettings()
+        self._projects = project_service
+        self._controller_ip = controller_ip
+        self._default_lb_cidr = default_lb_cidr
 
     def attach_recovery_handler(self, handler: RecoveryAckHandler) -> None:
         self._recovery_ack_handler = handler
@@ -113,10 +121,23 @@ class DefenseService:
             for cidr in self._safety.protected_cidrs:
                 if ip in ipaddress.ip_network(cidr, strict=False):
                     raise HTTPException(422, "Target belongs to protected infrastructure")
+            for auto_cidr in (self._controller_ip, self._default_lb_cidr):
+                if auto_cidr and ip in ipaddress.ip_network(auto_cidr, strict=False):
+                    raise HTTPException(422, "Target belongs to protected control-plane/LB host")
             if self._nodes is not None:
                 node = await self._nodes.get_node(str(node_id))
-                if ip == ipaddress.ip_address(node.ip_address):
-                    raise HTTPException(422, "Cannot block the node's own address")
+                try:
+                    if ip == ipaddress.ip_address(node.ip_address):
+                        raise HTTPException(422, "Cannot block the node's own address")
+                except ValueError:
+                    pass
+                if self._projects is not None:
+                    project = await self._projects.get_project(str(node.project_id))
+                    proj_lb = extract_unicast_ip_cidr(project.load_balancer.lb_url)
+                    if proj_lb and ip in ipaddress.ip_network(proj_lb, strict=False):
+                        raise HTTPException(
+                            422, "Target matches active project Load Balancer host"
+                        )
                 if self._policy_service is not None:
                     whitelist = await self._policy_service.list_whitelist(str(node.project_id))
                     for entry in whitelist.items:
@@ -161,10 +182,41 @@ class DefenseService:
     async def has_active_incident_actions(self, incident_id: uuid.UUID) -> bool:
         return await self._repo.has_active_blocking_actions_for_incident(incident_id)
 
+    async def incident_actions(self, incident_id: uuid.UUID) -> list[DefenseActionResponse]:
+        return [self._to_response(a) for a in await self._repo.get_incident_actions(incident_id)]
+
+    async def expire_overdue_commands(self) -> list[DefenseActionResponse]:
+        expired = await self._repo.expire_overdue_commands()
+        responses: list[DefenseActionResponse] = []
+        for action in expired:
+            resp = self._to_response(action)
+            responses.append(resp)
+            await self._broadcast(
+                RealtimeEventType.DEFENSE_ACTION_UPDATED,
+                resp.model_dump(mode="json"),
+            )
+            if (
+                action.incident_id is not None
+                and self._incidents is not None
+                and action.action_type != "UNBLOCK_IP_NFTABLES"
+            ):
+                await self._incidents.mark_defense_failed(
+                    action.incident_id,
+                    stage="delivery",
+                    error_detail=action.error_message,
+                )
+        return responses
+
     async def mark_reverted(self, action_id: uuid.UUID) -> None:
         model = await self._repo.lock_action(action_id)
         if model is not None and model.status == "APPLIED":
             model.status = "REVERTED"
+            if self._policy_service is not None and model.target_ip:
+                await self._policy_service.reset_target_cooldown(
+                    model.node_id,
+                    model.target_ip,
+                    policy_id=str(model.policy_id) if model.policy_id else None,
+                )
             await self._broadcast(
                 RealtimeEventType.DEFENSE_ACTION_REVERTED,
                 self._to_response(model).model_dump(mode="json"),
@@ -326,6 +378,12 @@ class DefenseService:
             )
         action.status = "CANCELLED"
         action.error_message = "Cancelled by operator before delivery"
+        if self._policy_service is not None and action.target_ip:
+            await self._policy_service.reset_target_cooldown(
+                action.node_id,
+                action.target_ip,
+                policy_id=str(action.policy_id) if action.policy_id else None,
+            )
         response = self._to_response(action)
         await self._broadcast(
             RealtimeEventType.DEFENSE_ACTION_UPDATED, response.model_dump(mode="json")
@@ -493,9 +551,9 @@ class DefenseService:
                     409, "Late receipt conflicts with a newer active action; reconcile host"
                 )
         executed = request.executed_at
-        if executed is None or executed > now + timedelta(seconds=30):
+        if executed is None or executed > now + timedelta(seconds=300):
             raise HTTPException(422, "ACK requires a valid execution timestamp")
-        if executed < ensure_utc(action.created_at) - timedelta(seconds=30):
+        if executed < ensure_utc(action.created_at) - timedelta(seconds=300):
             raise HTTPException(422, "Execution precedes command creation")
         if request.status == DefenseActionStatus.APPLIED:
             if executed > ensure_utc(action.expires_at):

@@ -24,6 +24,6 @@ agent:
   heartbeat_interval_seconds: 5
   telemetry_interval_seconds: 5
   telemetry_batch_size: 5
-  telemetry_collector_type: real  # real | fake
+  telemetry_collector_type: real
   telemetry_disk_path: "/"
   identity_path: "data/agent_identity.json"
