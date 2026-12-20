@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import type { Node, DefenseAction } from "../types";
 import { cancelDefenseAction, fetchDefenseActions, revertDefenseAction } from "../api";
-import { isDeliveryFailureMessage } from "../presentation";
+import { formatRelativeTime, isDeliveryFailureMessage } from "../presentation";
 import { ManualBlockModal } from "./ManualBlockModal";
 import type { SecurityToastPayload } from "./SecurityToast";
 
@@ -69,18 +69,6 @@ function formatDuration(seconds: number): string {
     return secs > 0 ? `${mins} phút ${secs} giây` : `${mins} phút`;
   }
   return `${secs} giây`;
-}
-
-function formatRelativeTime(dateString: string): string {
-  const diffMs = Date.now() - new Date(dateString).getTime();
-  const diffSec = Math.floor(diffMs / 1000);
-  if (diffSec < 60) return "Vừa xong";
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin} phút trước`;
-  const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour} giờ trước`;
-  const diffDay = Math.floor(diffHour / 24);
-  return `${diffDay} ngày trước`;
 }
 
 export function DefenseView({

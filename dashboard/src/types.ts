@@ -75,12 +75,14 @@ export interface RealtimeMessage {
   timestamp: string;
 }
 
+export type DetectionSeverity = 'MEDIUM' | 'HIGH' | 'CRITICAL';
+
 export interface DetectionEvent {
   id: string;
   incident_id?: string | null;
   node_id: string;
   detector_name: string;
-  severity: 'MEDIUM' | 'HIGH' | 'CRITICAL';
+  severity: DetectionSeverity;
   attacker_ip?: string | null;
   confidence_score?: number;
   detected_at: string;
@@ -93,7 +95,6 @@ export interface DetectionEvent {
 
 export type IncidentStatus = 'DETECTED' | 'MITIGATING' | 'RESOLVED' | 'FALSE_POSITIVE';
 export type IncidentDefenseStatus = 'DELIVERY_FAILED' | 'EXECUTION_FAILED';
-export type DetectionSeverity = 'MEDIUM' | 'HIGH' | 'CRITICAL';
 
 export interface Incident {
   id: string;
@@ -112,20 +113,8 @@ export interface Incident {
   targeted_service?: string | null;
 }
 
-export interface DetectionEventResponse {
-  id: string;
-  incident_id?: string | null;
-  node_id: string;
-  detector_name: string;
-  severity: DetectionSeverity;
-  attacker_ip?: string | null;
-  confidence_score: number;
-  details: Record<string, unknown>;
-  detected_at: string;
-}
-
 export interface IncidentDetail extends Incident {
-  events: DetectionEventResponse[];
+  events: DetectionEvent[];
 }
 
 export type DefenseActionStatus =
@@ -181,24 +170,12 @@ export interface IPWhitelist {
 export type PresetProfileType = "balanced" | "high_sensitivity" | "resource_saving";
 
 export interface TelemetryDetectionPreset {
-  id: PresetProfileType;
   name: string;
-  tagline: string;
-  description: string;
-  recommendedFor: string;
-  badgeTone: "ok" | "warn" | "medium";
   telemetry_interval_seconds: number;
-  consecutive_samples: number;
   cpu_overload_window_seconds: number;
-  memory_overload_window_seconds: number;
-  disk_overload_window_seconds: number;
   network_window_seconds: number;
   network_step_seconds: number;
-  port_scan_threshold_ports: number;
-  syn_flood_min_syn: number;
-  syn_ack_ratio: number;
   agent_cpu_impact: string;
-  network_overhead: string;
 }
 
 export interface ProjectSettings {

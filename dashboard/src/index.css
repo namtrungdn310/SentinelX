@@ -12,7 +12,6 @@
     --font-mono: "IBM Plex Mono", Consolas, monospace;
     --bg-canvas: #f5f6f7;
     --bg-panel: #ffffff;
-    --bg-raised: #ffffff;
     --bg-panel-header: #f8f9fa;
     --bg-subtle: #eceef1;
     --bg-panel-hover: #f1f3f5;
@@ -44,11 +43,6 @@
     --focus-ring: #000000;
     --bg-selected: #eef1f5;
     --action-primary: #25282d;
-    --action-primary-hover: #3e4249;
-    --status-critical: var(--status-crit);
-    --status-critical-bg: var(--status-crit-bg);
-    --status-online: var(--status-ok);
-    --primary: var(--brand-indigo);
     --radius-xs: 6px;
     --radius-sm: 10px;
     --radius-md: 18px;
@@ -146,18 +140,8 @@ body,
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
 }
-.text-title {
-    font-size: 15px;
-    font-weight: 600;
-    color: var(--text-primary);
-}
 .text-body {
     font-size: 15px;
-    color: var(--text-secondary);
-}
-.text-label {
-    font-size: 13px;
-    font-weight: 500;
     color: var(--text-secondary);
 }
 .btn {
@@ -269,8 +253,7 @@ body,
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
     transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, transform 100ms ease;
 }
-.icon-button:hover,
-.icon-button.is-active {
+.icon-button:hover {
     background: var(--bg-panel-hover);
     color: #000000;
     border-color: #000000;
@@ -341,26 +324,24 @@ body,
     background: currentColor;
     flex-shrink: 0;
 }
-.status-badge.ok,
-.status-badge.online {
+.status-badge.ok {
     color: var(--status-ok);
     background: var(--status-ok-bg);
     border-color: var(--status-ok-border);
 }
-.status-badge.warn,
-.status-badge.degraded {
+.status-badge.warn {
     color: var(--status-warn);
     background: var(--status-warn-bg);
     border-color: var(--status-warn-border);
 }
-.status-badge.crit,
-.status-badge.offline {
+.status-badge.crit {
     color: var(--status-crit);
     background: var(--status-crit-bg);
     border-color: var(--status-crit-border);
 }
 .status-badge.unknown,
-.status-badge.unenrolled {
+.status-badge.unenrolled,
+.status-badge.neutral {
     color: var(--status-neutral);
     background: var(--status-neutral-bg);
     border-color: var(--status-neutral-border);
@@ -448,8 +429,7 @@ body,
     gap: 16px;
     padding: 20px 24px;
 }
-.modal-actions,
-.modal-footer {
+.modal-actions {
     flex-shrink: 0;
     display: flex;
     justify-content: flex-end;
@@ -508,7 +488,6 @@ textarea:focus-visible,
 .event-search:focus-within,
 .scope-filters select:focus,
 .filter-group select:focus,
-.workspace-crumb select:focus,
 .telemetry-controls select:focus,
 .telemetry-host-toolbar select:focus,
 .defense-toolbar select:focus {
@@ -559,6 +538,7 @@ textarea:focus-visible,
 .host-detail-summary {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 10px;
     font-size: 13px;
     color: var(--text-secondary);
@@ -664,17 +644,6 @@ textarea:focus-visible,
 .token-section > button {
     justify-self: start;
 }
-.token-result {
-    display: grid;
-    gap: 10px;
-    margin-bottom: 16px;
-}
-.token-result .code-box {
-    overflow-wrap: anywhere;
-}
-.token-result button {
-    justify-self: start;
-}
 .agent-install-section {
     display: grid;
     gap: 12px;
@@ -754,8 +723,126 @@ textarea:focus-visible,
     flex-shrink: 0;
     margin-top: 3px;
 }
-.help-modal p {
+.install-level2-options {
+    display: grid;
+    gap: 10px;
+    padding: 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+}
+.install-level2-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+.install-level2-title svg {
+    color: var(--brand-cyan);
+    flex-shrink: 0;
+}
+.install-level2-toggles {
+    display: grid;
+    gap: 7px;
+}
+.install-checkbox-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
     color: var(--text-secondary);
+    cursor: pointer;
+}
+.install-checkbox-label input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    accent-color: var(--brand-cyan);
+    cursor: pointer;
+}
+.install-iface-group {
+    display: grid;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--border-subtle);
+}
+.install-iface-group > label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+.install-iface-row {
+    display: grid;
+    gap: 6px;
+}
+.iface-chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.iface-chip {
+    padding: 3px 9px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-panel);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+.iface-chip:hover {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+}
+.iface-chip.active {
+    border-color: var(--brand-cyan);
+    background: color-mix(in srgb, var(--brand-cyan) 12%, var(--bg-panel));
+    color: var(--brand-cyan);
+    font-weight: 600;
+}
+.iface-chip:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+}
+.node-inline-edit-panel {
+    display: grid;
+    gap: 10px;
+    padding: 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+}
+.node-inline-edit-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 10px;
+}
+.node-inline-edit-actions {
+    display: flex;
+    gap: 8px;
+}
+.node-detail-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+.node-delete-zone {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-right: auto;
+}
+.node-detail-main-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+}
+.node-delete-trigger {
+    color: var(--status-crit);
 }
 kbd {
     border: 1px solid var(--border-strong);

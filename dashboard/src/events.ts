@@ -47,11 +47,50 @@ export function eventLabel(event: string): string {
   return Object.hasOwn(eventLabels, event) ? eventLabels[event] : "Sự kiện khác";
 }
 
-export function detectionMessage(event: RealtimeMessage): string {
+function detectionMessage(event: RealtimeMessage): string {
   const details = event.data.details;
   const severity = severityLabel(String(event.data.severity), "Cảnh báo");
   if (!details || typeof details !== "object" || Array.isArray(details)) return severity;
   const value = details as Record<string, unknown>;
+
+  // Network attack detection events (M4: SYN_FLOOD, PORT_SCAN, UDP_FLOOD, TRAFFIC_SPIKE)
+  const attackType = typeof value.attack_type === "string" ? value.attack_type.toUpperCase() : "";
+  const sourceIp =
+    (typeof value.source_ip === "string" && value.source_ip) ||
+    (typeof event.data.attacker_ip === "string" && event.data.attacker_ip) ||
+    "";
+  if (attackType || sourceIp) {
+    const attackLabels: Record<string, string> = {
+      SYN_FLOOD: "SYN Flood",
+      PORT_SCAN: "Dò quét cổng",
+      UDP_FLOOD: "UDP Flood",
+      TRAFFIC_SPIKE: "Đột biến lưu lượng",
+    };
+    const label = attackLabels[attackType] ?? "Bất thường mạng";
+    const extra =
+      value.extra_context && typeof value.extra_context === "object"
+        ? (value.extra_context as Record<string, unknown>)
+        : undefined;
+    const ipPart = sourceIp ? ` · IP ${sourceIp}` : "";
+    if (attackType === "PORT_SCAN") {
+      const portCount =
+        typeof extra?.ports_scanned_count === "number"
+          ? extra.ports_scanned_count
+          : Array.isArray(value.targeted_ports)
+            ? value.targeted_ports.length
+            : null;
+      const portPart = portCount !== null ? ` · ${portCount} cổng` : "";
+      return `${severity} · ${label}${ipPart}${portPart}`;
+    }
+    if (attackType === "SYN_FLOOD" && typeof value.syn_count === "number") {
+      return `${severity} · ${label}${ipPart} · ${value.syn_count} SYN`;
+    }
+    if (typeof value.packet_count === "number") {
+      return `${severity} · ${label}${ipPart} · ${value.packet_count} pkt`;
+    }
+    return `${severity} · ${label}${ipPart}`;
+  }
+
   const names: Record<string, string> = {
     cpu_percent: "CPU",
     memory_percent: "RAM",
@@ -101,11 +140,45 @@ export function formatRealtimeMessage(event: RealtimeMessage): string {
     return `Cập nhật ${title}${readable ? ` → ${readable}` : ""}`;
   }
   if (event.event === "defense_action_created") {
+    const actionType = String(event.data.action_type ?? "BLOCK_IP_NFTABLES");
+    const cmdPayload =
+      event.data.command_payload && typeof event.data.command_payload === "object"
+        ? (event.data.command_payload as Record<string, unknown>)
+        : undefined;
+    if (actionType === "UNBLOCK_IP_NFTABLES") {
+      const target = event.data.target_ip ? `địa chỉ IP ${event.data.target_ip}` : "mục tiêu";
+      return `Tường lửa: Xếp hàng gỡ chặn ${target}`;
+    }
+    if (actionType === "RESTART_SERVICE") {
+      const svc = String(cmdPayload?.service_name ?? cmdPayload?.target ?? "dịch vụ");
+      return `Khôi phục: Xếp hàng khởi động lại ${svc}`;
+    }
+    if (actionType === "CLEAR_OS_CACHE") {
+      return "Khôi phục: Xếp hàng giải phóng bộ nhớ đệm hệ điều hành";
+    }
     const target = event.data.target_ip ? `địa chỉ IP ${event.data.target_ip}` : "mục tiêu";
-    const duration = event.data.duration_seconds
-      ? ` trong ${Math.floor(Number(event.data.duration_seconds) / 60)} phút`
+    const rawDuration = event.data.duration_seconds ?? cmdPayload?.duration_seconds;
+    const duration = rawDuration
+      ? ` trong ${Math.max(1, Math.floor(Number(rawDuration) / 60))} phút`
       : "";
     return `Tường lửa: Khóa ${target} trên máy chủ${duration}`;
+  }
+  if (event.event === "defense_action_updated") {
+    const actionType = String(event.data.action_type ?? "");
+    const status = String(event.data.status ?? "");
+    const target = event.data.target_ip ? `IP ${event.data.target_ip}` : "lệnh bảo vệ";
+    if (status === "APPLIED") {
+      return actionType === "UNBLOCK_IP_NFTABLES"
+        ? `Tường lửa: Đã gỡ chặn ${target} trên nftables`
+        : `Tường lửa: Đã áp dụng chặn ${target} trên nftables`;
+    }
+    if (status === "CANCELLED") {
+      return `Tường lửa: Đã hủy lệnh chờ cho ${target}`;
+    }
+    if (status === "FAILED" || status === "EXPIRED") {
+      return `Tường lửa: Thực thi thất bại đối với ${target}`;
+    }
+    return `Tường lửa: Cập nhật trạng thái ${target} → ${status}`;
   }
   if (event.event === "defense_action_reverted") {
     const target = event.data.target_ip ? `địa chỉ IP ${event.data.target_ip}` : "mục tiêu";

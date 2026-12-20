@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Check, Copy, Download, Terminal } from "lucide-react";
+import { Check, Copy, Download, Shield, Terminal } from "lucide-react";
 import type { AgentBundleInfo } from "../types";
 import {
   type AgentInstallMode,
@@ -7,6 +7,19 @@ import {
   buildLinuxBundleCommand,
   formatBundleSize,
 } from "../agentInstall";
+
+const COMMON_IFACES = ["tailscale0", "ens33", "eth0", "enp0s3"] as const;
+
+function isLoopbackControllerUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  } catch {
+    return /(?:^|\/\/)(?:localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(trimmed);
+  }
+}
 
 interface Props {
   nodeId: string;
@@ -27,6 +40,10 @@ export function AgentInstallSection({
 }: Props) {
   const id = useId();
   const [mode, setMode] = useState<AgentInstallMode>("bundle");
+  const [enableCapture, setEnableCapture] = useState(true);
+  const [networkInterface, setNetworkInterface] = useState("");
+  const [enableDefense, setEnableDefense] = useState(true);
+  const [forceEnroll, setForceEnroll] = useState(false);
   const [copiedTarget, setCopiedTarget] = useState<"command" | "token" | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -39,12 +56,20 @@ export function AgentInstallSection({
     };
   }, []);
 
+  const installOptions = {
+    enableCapture,
+    networkInterface,
+    enableDefense,
+    forceEnroll,
+  };
+
   const command =
     mode === "bundle"
-      ? buildLinuxBundleCommand({ controllerUrl, nodeId, bundleInfo })
-      : buildDevUvCommand({ controllerUrl, nodeId, token });
+      ? buildLinuxBundleCommand({ controllerUrl, nodeId, bundleInfo, options: installOptions })
+      : buildDevUvCommand({ controllerUrl, nodeId, token, options: installOptions });
 
   const downloadPath = bundleInfo?.download_path || "/api/v1/system/agent-bundle/download";
+  const isLoopbackUrl = isLoopbackControllerUrl(controllerUrl);
 
   const copyText = async (value: string, target: "command" | "token") => {
     try {
@@ -82,6 +107,12 @@ export function AgentInstallSection({
         </div>
       )}
 
+      {isLoopbackUrl && (
+        <p className="field-hint install-bundle-warning" role="status">
+          Cảnh báo Multi-Host: Controller URL đang trỏ về <code className="font-mono">localhost</code> / loopback. Nếu chạy lệnh này trên VM hoặc máy Linux khác, hãy đổi sang IP LAN hoặc Tailscale (<code className="font-mono">100.x.y.z</code>) của máy Controller.
+        </p>
+      )}
+
       <div
         className="lb-algo-segmented lb-algo-segmented-full install-mode-tabs"
         role="tablist"
@@ -105,6 +136,77 @@ export function AgentInstallSection({
         >
           Chạy nhanh (uv run)
         </button>
+      </div>
+
+      <div className="install-level2-options" role="group" aria-label="Tùy chọn bảo vệ Level-2">
+        <div className="install-level2-title">
+          <Shield size={14} aria-hidden="true" />
+          <span>Cấu hình Multi-Host thực tế (M2 + M7)</span>
+        </div>
+        <div className="install-level2-toggles">
+          <label className="install-checkbox-label">
+            <input
+              type="checkbox"
+              checked={enableCapture}
+              onChange={(e) => setEnableCapture(e.target.checked)}
+            />
+            <span>Bật bắt gói mạng Scapy (<code className="font-mono">CAP_NET_RAW</code>)</span>
+          </label>
+          <label className="install-checkbox-label">
+            <input
+              type="checkbox"
+              checked={enableDefense}
+              onChange={(e) => setEnableDefense(e.target.checked)}
+            />
+            <span>Bật tường lửa <code className="font-mono">nftables</code> (<code className="font-mono">CAP_NET_ADMIN</code>)</span>
+          </label>
+          {mode === "bundle" && (
+            <label className="install-checkbox-label">
+              <input
+                type="checkbox"
+                checked={forceEnroll}
+                onChange={(e) => setForceEnroll(e.target.checked)}
+              />
+              <span>Ghi đè danh tính cũ (<code className="font-mono">--force</code> khi đăng ký lại)</span>
+            </label>
+          )}
+        </div>
+        {enableCapture && (
+          <div className="install-iface-group">
+            <label htmlFor={`${id}-net-iface`}>Card mạng lắng nghe (tùy chọn)</label>
+            <div className="install-iface-row">
+              <input
+                id={`${id}-net-iface`}
+                className="form-input font-mono"
+                type="text"
+                maxLength={15}
+                placeholder="Tự động nhận diện (hoặc nhập tailscale0, ens33...)"
+                value={networkInterface}
+                onChange={(e) => setNetworkInterface(e.target.value)}
+                aria-describedby={`${id}-net-iface-hint`}
+              />
+              <div className="iface-chip-row" role="group" aria-label="Gợi ý card mạng phổ biến">
+                {COMMON_IFACES.map((iface) => (
+                  <button
+                    key={iface}
+                    type="button"
+                    className={`iface-chip font-mono ${networkInterface.trim() === iface ? "active" : ""}`}
+                    onClick={() =>
+                      setNetworkInterface((prev) => (prev.trim() === iface ? "" : iface))
+                    }
+                  >
+                    {iface}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <small id={`${id}-net-iface-hint`} className="field-hint">
+              Nếu kiểm thử qua mạng Tailscale (<code className="font-mono">100.x.y.z</code>), chọn{" "}
+              <code className="font-mono">tailscale0</code>; mạng LAN/VMware kiểm tra bằng{" "}
+              <code className="font-mono">ip -br addr</code>.
+            </small>
+          </div>
+        )}
       </div>
 
       {copyError && (

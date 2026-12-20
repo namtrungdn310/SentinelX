@@ -3,6 +3,7 @@ import { ArrowRight, Check, Server, X } from "lucide-react";
 import type { Node, Project } from "../types";
 import { createEnrollmentToken, createNode } from "../api";
 import { getDefaultAgentControllerUrl } from "../agentInstall";
+import { isValidIpLiteral } from "../presentation";
 import { AgentInstallSection } from "./AgentInstallSection";
 import { Modal } from "./Modal";
 import { useAgentBundleInfo } from "./useAgentBundleInfo";
@@ -27,6 +28,7 @@ export function AddNodeModal({
   );
   const [hostname, setHostname] = useState("");
   const [ipAddress, setIpAddress] = useState("");
+  const [ipError, setIpError] = useState<string | null>(null);
   const [controllerUrl, setControllerUrl] = useState(getDefaultAgentControllerUrl);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -54,14 +56,21 @@ export function AddNodeModal({
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     const targetProjectId = selectedProjectId || projectId;
-    if (!hostname.trim() || !ipAddress.trim() || !targetProjectId) return;
+    const trimmedHost = hostname.trim();
+    const trimmedIp = ipAddress.trim();
+    if (!trimmedHost || !trimmedIp || !targetProjectId) return;
+    if (!isValidIpLiteral(trimmedIp)) {
+      setIpError("Địa chỉ IP không hợp lệ (ví dụ: 192.168.1.15, 100.64.0.12 hoặc fd00::1).");
+      return;
+    }
+    setIpError(null);
     setLoading(true);
     setError(null);
     try {
       const node: Node = await createNode(
         targetProjectId,
-        hostname.trim(),
-        ipAddress.trim(),
+        trimmedHost,
+        trimmedIp,
       );
       setCreatedNode(node);
       onNodeCreated(node);
@@ -155,13 +164,32 @@ export function AddNodeModal({
                 className="form-input font-mono"
                 placeholder="192.168.1.15"
                 value={ipAddress}
-                onChange={(event) => setIpAddress(event.target.value)}
+                onChange={(event) => {
+                  const nextVal = event.target.value;
+                  setIpAddress(nextVal);
+                  if (ipError && isValidIpLiteral(nextVal.trim())) {
+                    setIpError(null);
+                  }
+                }}
+                onBlur={() => {
+                  const trimmed = ipAddress.trim();
+                  if (trimmed && !isValidIpLiteral(trimmed)) {
+                    setIpError("Địa chỉ IP không hợp lệ (ví dụ: 192.168.1.15, 100.64.0.12 hoặc fd00::1).");
+                  }
+                }}
+                aria-invalid={Boolean(ipError)}
+                aria-describedby={ipError ? `${id}-ip-error` : undefined}
                 required
                 pattern={".*\\S.*"}
-                minLength={7}
+                minLength={2}
                 maxLength={45}
                 disabled={loading}
               />
+              {ipError && (
+                <p id={`${id}-ip-error`} className="form-error" role="alert">
+                  {ipError}
+                </p>
+              )}
             </div>
             <div className="form-group">
               <label htmlFor={`${id}-url`}>Controller URL</label>

@@ -37,6 +37,7 @@ interface Props {
   nodes?: Node[];
   policies?: DefensePolicy[];
   defenseActions?: DefenseAction[];
+  initialDetail?: IncidentDetail | null;
 }
 
 export function IncidentDetailModal({
@@ -48,16 +49,17 @@ export function IncidentDetailModal({
   nodes,
   policies,
   defenseActions,
+  initialDetail,
 }: Props) {
   const id = useId();
-  const [detail, setDetail] = useState<IncidentDetail | null>(null);
+  const [detail, setDetail] = useState<IncidentDetail | null>(initialDetail ?? null);
   const [loading, setLoading] = useState(false);
   const [resolving, setResolving] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!incident) return;
+    if (!incident || initialDetail) return;
     let isMounted = true;
     const timer = window.setTimeout(() => {
       setLoading(true);
@@ -77,7 +79,7 @@ export function IncidentDetailModal({
       isMounted = false;
       window.clearTimeout(timer);
     };
-  }, [incident]);
+  }, [incident, initialDetail]);
 
   if (!isOpen || !incident) return null;
 
@@ -289,9 +291,30 @@ export function IncidentDetailModal({
           <div className="incident-events-list">
             {detail?.events && detail.events.length > 0 ? (
               detail.events.map((ev) => {
+                const extra =
+                  ev.details?.extra_context &&
+                  typeof ev.details.extra_context === "object" &&
+                  !Array.isArray(ev.details.extra_context)
+                    ? (ev.details.extra_context as Record<string, unknown>)
+                    : undefined;
+                const procName = ev.details?.process_name ?? extra?.process_name;
+                const procPid = ev.details?.pid ?? extra?.pid;
+                const procCount = Number(ev.details?.process_count ?? extra?.process_count ?? 1);
+                const mountPoint = ev.details?.mount_point ?? extra?.mount_point;
+                const scannedPorts =
+                  ev.details?.scanned_port_count ??
+                  extra?.ports_scanned_count ??
+                  (Array.isArray(ev.details?.targeted_ports)
+                    ? ev.details.targeted_ports.length
+                    : Array.isArray(ev.details?.destination_ports)
+                      ? ev.details.destination_ports.length
+                      : undefined);
+                const rawPps = ev.details?.packet_rate_pps ?? extra?.packets_per_second;
+                const rawBps = ev.details?.bytes_per_second ?? extra?.bytes_per_second;
+
                 const hasResourceInfo = Boolean(
-                  ev.details?.process_name ||
-                  ev.details?.pid ||
+                  procName ||
+                  procPid ||
                   ev.details?.current_value !== undefined ||
                   ev.details?.cpu_percent !== undefined
                 );
@@ -318,13 +341,13 @@ export function IncidentDetailModal({
                           <div className="event-metrics-right">
                             {(ev.detector_name === "syn_flood_detector" ||
                               ev.details?.attack_type === "SYN_FLOOD" ||
-                              ev.details?.syn_count !== undefined) ? (
+                              (ev.details?.syn_count !== undefined && Number(ev.details.syn_count) > 0 && !ev.details?.attack_type)) ? (
                               (ev.details?.metric_ratio !== undefined || ev.details?.syn_count !== undefined) && (
                                 <div className="event-metric-tag">
                                   <span>
                                     Tỷ lệ SYN/ACK:{" "}
                                     <strong className="font-mono">
-                                      {ev.details?.metric_ratio !== undefined
+                                      {ev.details?.metric_ratio !== undefined && ev.details?.metric_ratio !== null
                                         ? String(ev.details.metric_ratio)
                                         : (
                                             Number(ev.details?.syn_count || 0) /
@@ -337,36 +360,42 @@ export function IncidentDetailModal({
                             ) : (ev.detector_name === "port_scan_detector" ||
                               ev.details?.attack_type === "PORT_SCAN" ||
                               incident.title.toLowerCase().includes("quét cổng")) ? (
-                              (ev.details?.scanned_port_count !== undefined ||
-                                Array.isArray(ev.details?.targeted_ports) ||
-                                Array.isArray(ev.details?.destination_ports)) && (
+                              scannedPorts !== undefined && (
                                 <div className="event-metric-tag">
                                   <span>
                                     Số cổng quét:{" "}
                                     <strong className="font-mono">
-                                      {String(
-                                        ev.details?.scanned_port_count ??
-                                          (Array.isArray(ev.details?.targeted_ports)
-                                            ? ev.details.targeted_ports.length
-                                            : Array.isArray(ev.details?.destination_ports)
-                                              ? ev.details.destination_ports.length
-                                              : 0)
-                                      )}{" "}
-                                      cổng
+                                      {String(scannedPorts)} cổng
                                     </strong>
                                   </span>
                                 </div>
                               )
                             ) : (
                               <>
-                                {ev.details?.packet_rate_pps !== undefined && (
+                                {rawPps !== undefined && rawPps !== null && (
                                   <div className="event-metric-tag">
-                                    <span>Tốc độ: <strong className="font-mono">{String(ev.details.packet_rate_pps)} pps</strong></span>
+                                    <span>
+                                      Tốc độ:{" "}
+                                      <strong className="font-mono">
+                                        {typeof rawPps === "number"
+                                          ? Math.round(rawPps).toLocaleString("vi-VN")
+                                          : String(rawPps)}{" "}
+                                        pps
+                                      </strong>
+                                    </span>
                                   </div>
                                 )}
-                                {(ev.details?.byte_rate_mbps !== undefined || ev.details?.bytes_per_second !== undefined) && (
+                                {(ev.details?.byte_rate_mbps !== undefined ||
+                                  (rawBps !== undefined && rawBps !== null)) && (
                                   <div className="event-metric-tag">
-                                    <span>Băng thông: <strong className="font-mono">{ev.details.byte_rate_mbps !== undefined ? `${ev.details.byte_rate_mbps} MB/s` : `${formatBytes(Number(ev.details.bytes_per_second))}/s`}</strong></span>
+                                    <span>
+                                      Băng thông:{" "}
+                                      <strong className="font-mono">
+                                        {ev.details?.byte_rate_mbps !== undefined
+                                          ? `${String(ev.details.byte_rate_mbps)} MB/s`
+                                          : `${formatBytes(Number(rawBps))}/s`}
+                                      </strong>
+                                    </span>
                                   </div>
                                 )}
                               </>
@@ -377,30 +406,32 @@ export function IncidentDetailModal({
 
                       {hasResourceInfo && (
                         <div className="event-highlight-row resource-highlight">
-                          {ev.details?.process_name ? (
+                          {procName ? (
                             <div className="event-proc">
                               <Cpu size={14} />
-                              <strong className="font-mono">{String(ev.details.process_name)}</strong>
+                              <strong className="font-mono">{String(procName)}</strong>
 
-                              {(ev.details.pid || Number(ev.details.process_count || 1) > 1) && (
+                              {(Boolean(procPid) || procCount > 1) && (
                                 <span className="text-muted font-mono">
-                                  {`(${ev.details.pid ? `PID: ${String(ev.details.pid)}` : ""}${
-                                    ev.details.pid && Number(ev.details.process_count || 1) > 1 ? ", " : ""
-                                  }${
-                                    Number(ev.details.process_count || 1) > 1
-                                      ? `${String(ev.details.process_count)} workers`
-                                      : ""
-                                  })`}
+                                  {`(${procPid ? `PID: ${String(procPid)}` : ""}${
+                                    procPid && procCount > 1 ? ", " : ""
+                                  }${procCount > 1 ? `${String(procCount)} workers` : ""})`}
                                 </span>
                               )}
 
                               {(() => {
                                 const isMemory = String(ev.details?.metric_name || "").includes("memory");
                                 const procPct = isMemory
-                                  ? (ev.details?.process_percent ?? ev.details?.process_memory_percent)
-                                  : (ev.details?.process_percent ?? ev.details?.process_cpu_percent);
+                                  ? (ev.details?.process_percent ??
+                                    ev.details?.process_memory_percent ??
+                                    extra?.process_memory_percent ??
+                                    extra?.process_percent)
+                                  : (ev.details?.process_percent ??
+                                    ev.details?.process_cpu_percent ??
+                                    extra?.process_cpu_percent ??
+                                    extra?.process_percent);
                                 const hostPct = ev.details?.current_value ?? ev.details?.cpu_percent;
-                                if (procPct !== undefined) {
+                                if (procPct !== undefined && procPct !== null) {
                                   return (
                                     <span className="process-share-tag">
                                       ·{" "}
@@ -412,7 +443,7 @@ export function IncidentDetailModal({
                                     </span>
                                   );
                                 }
-                                if (hostPct !== undefined) {
+                                if (hostPct !== undefined && hostPct !== null) {
                                   return (
                                     <span className="process-share-tag">
                                       ·{" "}
@@ -435,9 +466,9 @@ export function IncidentDetailModal({
                               <span>
                                 Mức đo {String(ev.details?.metric_name || "").includes("memory") ? "RAM" : String(ev.details?.metric_name || "").includes("disk") ? "Đĩa" : "CPU"}:{" "}
                                 <strong className="font-mono">{String(ev.details?.current_value ?? ev.details?.cpu_percent)}%</strong>
-                                {Boolean(ev.details?.mount_point) && (
+                                {Boolean(mountPoint) && (
                                   <span className="text-muted font-mono" style={{ marginLeft: 6 }}>
-                                    (phân vùng {String(ev.details?.mount_point)})
+                                    (phân vùng {String(mountPoint)})
                                   </span>
                                 )}
                               </span>

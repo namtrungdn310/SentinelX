@@ -10,7 +10,7 @@ export interface User {
   created_at: string;
 }
 
-export interface PasswordCriteria {
+interface PasswordCriteria {
   minLength: boolean;
   hasUppercase: boolean;
   hasAlphaNumeric: boolean;
@@ -50,7 +50,7 @@ export function validatePasswordCriteria(password: string): PasswordCriteria {
   };
 }
 
-export function validateUsername(username: string): { valid: boolean; error?: string } {
+function validateUsername(username: string): { valid: boolean; error?: string } {
   const trimmed = username.trim();
   if (!trimmed) {
     return { valid: false, error: "Vui lòng nhập tên đăng nhập." };
@@ -70,7 +70,7 @@ export function validateUsername(username: string): { valid: boolean; error?: st
   return { valid: true };
 }
 
-export function validateEmail(email: string): { valid: boolean; error?: string } {
+function validateEmail(email: string): { valid: boolean; error?: string } {
   const trimmed = email.trim();
   if (!trimmed) {
     return { valid: false, error: "Vui lòng nhập địa chỉ email." };

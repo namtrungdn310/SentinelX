@@ -11,7 +11,6 @@ import type {
   Incident,
   IncidentDetail,
   IncidentStatus,
-  LBAlgorithmType,
   MetricQueryResponse,
   Node,
   NodeLBRoleType,
@@ -23,7 +22,11 @@ import type {
   RealtimeMessage,
 } from "./types";
 
-const API_BASE = "/api/v1";
+const API_BASE =
+  typeof import.meta.env.VITE_API_BASE_URL === "string" &&
+  import.meta.env.VITE_API_BASE_URL.trim()
+    ? import.meta.env.VITE_API_BASE_URL.trim().replace(/\/+$/, "")
+    : "/api/v1";
 
 async function extractApiError(res: Response, fallback: string): Promise<string> {
   let detail = res.statusText || `HTTP ${res.status}`;
@@ -204,6 +207,7 @@ export async function updateNode(
   nodeId: string,
   payload: {
     hostname?: string;
+    ip_address?: string;
     lb_role?: NodeLBRoleType;
     lb_backend_port?: number;
     lb_health_path?: string | null;
@@ -216,6 +220,13 @@ export async function updateNode(
   });
   if (!res.ok) throw new Error(await extractApiError(res, "Lỗi cập nhật máy chủ"));
   return normalizeNode(await res.json());
+}
+
+export async function deleteNode(nodeId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/nodes/${nodeId}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) throw new Error(await extractApiError(res, "Lỗi xóa máy chủ"));
 }
 
 export async function createEnrollmentToken(
@@ -398,37 +409,6 @@ export async function seedDefaultPolicies(projectId: string): Promise<DefensePol
   );
 }
 
-export async function createPolicy(
-  projectId: string,
-  policy: {
-    name: string;
-    event_type: string;
-    action_type: string;
-    target_params?: Record<string, unknown>;
-    cooldown_seconds?: number;
-    block_duration_seconds?: number;
-    is_auto_execute?: boolean;
-    is_active?: boolean;
-  },
-): Promise<DefensePolicy> {
-  const res = await fetch(`${API_BASE}/projects/${projectId}/defense-policies`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      name: policy.name,
-      event_type: policy.event_type,
-      action_type: policy.action_type,
-      target_params: policy.target_params ?? {},
-      cooldown_seconds: policy.cooldown_seconds ?? 300,
-      block_duration_seconds: policy.block_duration_seconds ?? 1800,
-      is_auto_execute: policy.is_auto_execute ?? true,
-      enabled: policy.is_active ?? true,
-    }),
-  });
-  if (!res.ok) throw new Error(await extractApiError(res, "Lỗi tạo chính sách phòng thủ"));
-  return normalizePolicyResponse(await res.json());
-}
-
 export async function updatePolicy(
   policyId: string,
   update: {
@@ -459,13 +439,6 @@ export async function updatePolicy(
   });
   if (!res.ok) throw new Error(await extractApiError(res, "Lỗi cập nhật chính sách"));
   return normalizePolicyResponse(await res.json());
-}
-
-export async function deletePolicy(policyId: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/defense-policies/${policyId}`, {
-    method: "DELETE",
-  });
-  if (!res.ok) throw new Error(await extractApiError(res, "Lỗi xóa chính sách"));
 }
 
 export async function fetchWhitelist(projectId: string): Promise<IPWhitelist[]> {
@@ -558,32 +531,6 @@ export async function fetchProjectLBStatus(projectId: string): Promise<ProjectLB
     signal: AbortSignal.timeout(10000),
   });
   if (!res.ok) throw new Error(await extractApiError(res, "Lỗi tải trạng thái Load Balancer"));
-  return res.json();
-}
-
-export async function updateProjectLBConfig(
-  projectId: string,
-  config: ProjectLBConfig,
-): Promise<ProjectLBStatus> {
-  const res = await fetch(`${API_BASE}/projects/${projectId}/load-balancer`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(config),
-  });
-  if (!res.ok) throw new Error(await extractApiError(res, "Lỗi lưu cấu hình Load Balancer"));
-  return res.json();
-}
-
-export async function switchProjectLBAlgorithm(
-  projectId: string,
-  algorithm: LBAlgorithmType,
-): Promise<ProjectLBStatus> {
-  const res = await fetch(`${API_BASE}/projects/${projectId}/load-balancer/algorithm`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ algorithm }),
-  });
-  if (!res.ok) throw new Error(await extractApiError(res, "Lỗi đổi thuật toán"));
   return res.json();
 }
 

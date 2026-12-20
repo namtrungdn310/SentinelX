@@ -20,7 +20,7 @@ import {
   fetchWhitelist,
   deleteWhitelist,
 } from "../api";
-import { formatPolicyDuration } from "../presentation";
+import { formatPolicyDuration, formatRelativeTime } from "../presentation";
 import { AddWhitelistModal } from "./AddWhitelistModal";
 import { EditPolicyModal } from "./EditPolicyModal";
 
@@ -33,18 +33,6 @@ interface Props {
   onNotify?: (toast: SecurityToastPayload) => void;
   initialPolicies?: DefensePolicy[];
   initialWhitelist?: IPWhitelist[];
-}
-
-function formatRelativeTime(dateString: string): string {
-  const diffMs = Date.now() - new Date(dateString).getTime();
-  const diffSec = Math.floor(diffMs / 1000);
-  if (diffSec < 60) return "Vừa xong";
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin} phút trước`;
-  const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour} giờ trước`;
-  const diffDay = Math.floor(diffHour / 24);
-  return `${diffDay} ngày trước`;
 }
 
 export function PoliciesView({
@@ -513,7 +501,9 @@ export function PoliciesView({
                         <small>
                           {!policy.is_active
                             ? "Chỉ ghi nhận sự cố — không tự động can thiệp máy chủ"
-                            : "Tự động kích hoạt bảo vệ khi phát hiện sự cố"}
+                            : policy.action_type === "ALERT_ONLY" || !policy.is_auto_execute
+                              ? "Tự động ghi nhận và cảnh báo sự cố theo thời gian thực"
+                              : "Tự động kích hoạt bảo vệ khi phát hiện sự cố"}
                         </small>
                       </div>
                       <button

@@ -25,5 +25,16 @@ export default defineConfig(({ mode }) => {
         },
       },
     },
+    preview: {
+      port: 5174,
+      host: true,
+      proxy: {
+        "/api": {
+          target: controllerTarget,
+          changeOrigin: true,
+          ws: true,
+        },
+      },
+    },
   };
 });

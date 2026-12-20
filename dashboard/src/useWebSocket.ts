@@ -1,17 +1,40 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { RealtimeMessage } from "./types";
 
 interface Options {
   onMessage?: (message: RealtimeMessage) => void;
   enabled?: boolean;
 }
+
+function buildWebSocketUrl(): string {
+  const explicitWs = import.meta.env.VITE_WS_BASE_URL;
+  if (typeof explicitWs === "string" && explicitWs.trim()) {
+    return `${explicitWs.trim().replace(/\/+$/, "")}/api/v1/ws`;
+  }
+  const explicitApi = import.meta.env.VITE_API_BASE_URL;
+  if (typeof explicitApi === "string" && /^https?:\/\//i.test(explicitApi.trim())) {
+    const wsBase = explicitApi
+      .trim()
+      .replace(/\/+$/, "")
+      .replace(/\/api\/v1$/, "")
+      .replace(/^http:/i, "ws:")
+      .replace(/^https:/i, "wss:");
+    return `${wsBase}/api/v1/ws`;
+  }
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${window.location.host}/api/v1/ws`;
+}
+
 export function useWebSocket({ onMessage, enabled = true }: Options = {}) {
   const [connection, setConnection] = useState<{
     socket: WebSocket;
     latencyMs: number | null;
   } | null>(null);
-  const [lastMessage, setLastMessage] = useState<RealtimeMessage | null>(null);
-  const [attempt, setAttempt] = useState(0);
+  const onMessageRef = useRef(onMessage);
+
+  useEffect(() => {
+    onMessageRef.current = onMessage;
+  }, [onMessage]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -22,10 +45,7 @@ export function useWebSocket({ onMessage, enabled = true }: Options = {}) {
     let started: number | null = null;
     function connect() {
       if (disposed) return;
-      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const current = new WebSocket(
-        `${protocol}//${window.location.host}/api/v1/ws`,
-      );
+      const current = new WebSocket(buildWebSocketUrl());
       socket = current;
       current.onopen = () => {
         if (disposed) return;
@@ -56,8 +76,7 @@ export function useWebSocket({ onMessage, enabled = true }: Options = {}) {
             }
             return;
           }
-          setLastMessage(message);
-          onMessage?.(message);
+          onMessageRef.current?.(message);
         } catch {
           /* Ignore malformed frames; keep the connection alive. */
         }
@@ -77,14 +96,12 @@ export function useWebSocket({ onMessage, enabled = true }: Options = {}) {
       window.clearInterval(ping);
       socket?.close();
     };
-  }, [enabled, onMessage, attempt]);
+  }, [enabled]);
 
   const isConnected =
     enabled && connection?.socket.readyState === WebSocket.OPEN;
   return {
     isConnected,
     latencyMs: isConnected ? (connection?.latencyMs ?? null) : null,
-    lastMessage,
-    reconnect: () => setAttempt((previous) => previous + 1),
   };
 }
