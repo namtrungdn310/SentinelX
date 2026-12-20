@@ -1,11 +1,8 @@
 import { useRef, useEffect } from "react";
 import { Search, Radio, RefreshCw } from "lucide-react";
-import type { Project } from "../types";
 
 interface HeaderProps {
-  projects?: Project[];
   selectedProject?: string | null;
-  onSelectProject?: (id: string | null) => void;
   searchQuery: string;
   onSearchChange: (query: string) => void;
   onSearchSubmit?: () => void;

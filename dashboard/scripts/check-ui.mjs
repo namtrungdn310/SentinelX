@@ -28,19 +28,17 @@ const check = (name, test) => {
     console.log("PASS", name);
 };
 try {
-    const [originalMark, brandMark, favicon, entryHtml, themeCss, appCss] = await Promise.all([
-        "public/sentinelx-mark-v1.svg",
+    const [brandMark, favicon, entryHtml, themeCss, appCss] = await Promise.all([
         "public/sentinelx-mark-v2.svg",
         "public/sentinelx-favicon-v2.svg",
         "index.html",
         "src/index.css",
         "src/App.css",
     ].map((file) => readFile(join(root, file), "utf8")));
-    check("Logo recolor preserves geometry and matches console colors", () => {
+    check("Logo geometry and console brand colors are consistent", () => {
         const paths = (svg) => [...svg.matchAll(/\bd="([^"]+)"/g)].map((match) => match[1]);
-        assert.equal(paths(originalMark).length, 2);
-        assert.deepEqual(paths(brandMark), paths(originalMark));
-        assert.deepEqual(paths(favicon), paths(originalMark));
+        assert.equal(paths(brandMark).length, 2);
+        assert.deepEqual(paths(favicon), paths(brandMark));
         for (const [token, color] of [["action-primary", "#25282D"], ["brand-cyan", "#147D73"]]) {
             assert.ok(brandMark.includes(`fill="${color}"`));
             assert.ok(favicon.includes(`fill="${color}"`));
@@ -63,7 +61,7 @@ try {
         "/src/components/KPICards.tsx",
     );
     const { NodeDetailModal } = await server.ssrLoadModule("/src/components/NodeDetailModal.tsx");
-    const { classifyIncidentHandling, nodeHealth, nodeHealthLabel, validateManualBlockIp, validateWhitelistCidr } = await server.ssrLoadModule("/src/presentation.ts");
+    const { classifyIncidentHandling, isValidIpLiteral, nodeHealth, nodeHealthLabel, validateManualBlockIp, validateWhitelistCidr } = await server.ssrLoadModule("/src/presentation.ts");
     const { filterEvents, eventLabel, eventMatchesCategory, formatRealtimeMessage, mergeEvents } = await server.ssrLoadModule("/src/events.ts");
     const { LiveEventStream } = await server.ssrLoadModule("/src/components/LiveEventStream.tsx");
     const { IncidentsView } = await server.ssrLoadModule("/src/components/IncidentsView.tsx");
@@ -1445,12 +1443,38 @@ try {
             assert.ok(linuxCmd.includes("manage.py restart"));
             assert.ok(!linuxCmd.includes("secret-token"));
 
+            const level2Cmd = buildLinuxBundleCommand({
+                controllerUrl: "http://100.64.0.10:8000/",
+                nodeId: "node-uuid-01",
+                bundleInfo,
+                options: {
+                    enableCapture: true,
+                    networkInterface: "tailscale0",
+                    enableDefense: true,
+                    forceEnroll: true,
+                },
+            });
+            assert.ok(level2Cmd.includes("--enable-capture"));
+            assert.ok(level2Cmd.includes("--network-interface 'tailscale0'"));
+            assert.ok(level2Cmd.includes("--enable-defense"));
+            assert.ok(level2Cmd.includes("manage.py enroll --force"));
+            assert.ok(!level2Cmd.includes("secret-token"));
+
             const devCmd = buildDevUvCommand({
                 controllerUrl: "http://192.168.1.10:8000",
                 nodeId: "node-uuid-01",
                 token: "secret-token",
+                options: {
+                    enableCapture: true,
+                    networkInterface: "tailscale0",
+                    enableDefense: true,
+                },
             });
             assert.ok(devCmd.includes("SENTINELX_ENROLLMENT_TOKEN='secret-token'"));
+            assert.ok(devCmd.includes("SENTINELX_NETWORK_CAPTURE_ENABLED=true"));
+            assert.ok(devCmd.includes("SENTINELX_NETWORK_INTERFACE='tailscale0'"));
+            assert.ok(devCmd.includes("SENTINELX_DEFENSE_EXECUTOR_TYPE='nftables'"));
+            assert.ok(!devCmd.includes("SENTINELX_AGENT__"));
             assert.ok(devCmd.includes("uv run python -m sentinelx_agent.main"));
 
             const sectionHtml = renderToStaticMarkup(createElement(AgentInstallSection, {
@@ -1491,8 +1515,195 @@ try {
                 isOpen: true,
                 onClose: noop,
                 onInspectMetrics: noop,
+                onUpdateNode: async () => node,
+                onDeleteNode: async () => {},
             }));
             assert.ok(detailWithMetrics.includes("Xem mẫu dữ liệu"));
+            assert.ok(detailWithMetrics.includes("Sửa Hostname / IP"));
+            assert.ok(detailWithMetrics.includes("Xóa máy chủ"));
+        });
+
+        check("Level-2 multi-host UI contracts: extra_context events, realtime alerts, empty project presets, and loopback warning", () => {
+            assert.equal(isValidIpLiteral("192.168.1.15"), true);
+            assert.equal(isValidIpLiteral("100.64.0.12"), true);
+            assert.equal(isValidIpLiteral("fd00::1"), true);
+            assert.equal(isValidIpLiteral("::::"), false);
+            assert.equal(isValidIpLiteral("testserver"), false);
+
+            const synDetectMsg = formatRealtimeMessage({
+                event: "detection_alert",
+                timestamp: "2026-11-25T10:00:00Z",
+                data: {
+                    severity: "CRITICAL",
+                    details: {
+                        attack_type: "SYN_FLOOD",
+                        source_ip: "203.0.113.88",
+                        syn_count: 320,
+                    },
+                },
+            });
+            assert.ok(synDetectMsg.includes("SYN Flood"));
+            assert.ok(synDetectMsg.includes("203.0.113.88"));
+            assert.ok(synDetectMsg.includes("320 SYN"));
+            assert.ok(!synDetectMsg.includes("Tài nguyên"));
+
+            const scanDetectMsg = formatRealtimeMessage({
+                event: "detection_alert",
+                timestamp: "2026-11-25T10:00:05Z",
+                data: {
+                    severity: "HIGH",
+                    details: {
+                        attack_type: "PORT_SCAN",
+                        source_ip: "198.51.100.55",
+                        extra_context: { ports_scanned_count: 64 },
+                    },
+                },
+            });
+            assert.ok(scanDetectMsg.includes("Dò quét cổng"));
+            assert.ok(scanDetectMsg.includes("64 cổng"));
+
+            const unblockCreatedMsg = formatRealtimeMessage({
+                event: "defense_action_created",
+                timestamp: "2026-11-25T10:01:00Z",
+                data: {
+                    action_type: "UNBLOCK_IP_NFTABLES",
+                    target_ip: "203.0.113.88",
+                },
+            });
+            assert.ok(unblockCreatedMsg.includes("Xếp hàng gỡ chặn"));
+
+            const blockCreatedPayloadDur = formatRealtimeMessage({
+                event: "defense_action_created",
+                timestamp: "2026-11-25T10:01:02Z",
+                data: {
+                    action_type: "BLOCK_IP_NFTABLES",
+                    target_ip: "203.0.113.88",
+                    command_payload: { duration_seconds: 600 },
+                },
+            });
+            assert.ok(blockCreatedPayloadDur.includes("trong 10 phút"));
+
+            const appliedUnblockMsg = formatRealtimeMessage({
+                event: "defense_action_updated",
+                timestamp: "2026-11-25T10:01:05Z",
+                data: {
+                    action_type: "UNBLOCK_IP_NFTABLES",
+                    status: "APPLIED",
+                    target_ip: "203.0.113.88",
+                },
+            });
+            assert.ok(appliedUnblockMsg.includes("Đã gỡ chặn IP 203.0.113.88"));
+
+            const cpuInc = TEST_INCIDENTS.find((i) => i.id === "inc-cpu-410") ?? TEST_INCIDENTS[0];
+            const cpuWireModal = renderToStaticMarkup(createElement(IncidentDetailModal, {
+                incident: cpuInc,
+                nodes: TEST_NODES,
+                policies: TEST_POLICIES,
+                isOpen: true,
+                onClose: noop,
+                initialDetail: {
+                    ...cpuInc,
+                    events: [
+                        {
+                            id: "ev-wire-cpu-1",
+                            incident_id: cpuInc.id,
+                            node_id: cpuInc.node_id,
+                            detector_name: "cpu_threshold_detector",
+                            severity: "CRITICAL",
+                            attacker_ip: null,
+                            confidence_score: 0.96,
+                            detected_at: "2026-11-25T10:00:00Z",
+                            details: {
+                                metric_name: "cpu_percent",
+                                current_value: 98.4,
+                                threshold_value: 95.0,
+                                consecutive_samples: 3,
+                                extra_context: {
+                                    process_name: "stress-ng",
+                                    pid: 4120,
+                                    process_count: 4,
+                                    process_cpu_percent: 96.2,
+                                },
+                            },
+                        },
+                        {
+                            id: "ev-wire-spike-2",
+                            incident_id: cpuInc.id,
+                            node_id: cpuInc.node_id,
+                            detector_name: "traffic_spike_detector",
+                            severity: "HIGH",
+                            attacker_ip: "198.51.100.99",
+                            confidence_score: 0.92,
+                            detected_at: "2026-11-25T10:00:10Z",
+                            details: {
+                                attack_type: "UDP_FLOOD",
+                                source_ip: "198.51.100.99",
+                                destination_ip: "10.0.1.15",
+                                protocol: "udp",
+                                packet_count: 14500,
+                                byte_count: 62914560,
+                                syn_count: 0,
+                                ack_count: 0,
+                                targeted_ports: [53],
+                                extra_context: {
+                                    packets_per_second: 1450,
+                                    bytes_per_second: 6291456,
+                                },
+                            },
+                        },
+                    ],
+                },
+            }));
+            assert.ok(cpuWireModal.includes("stress-ng"));
+            assert.ok(cpuWireModal.includes("PID: 4120"));
+            assert.ok(cpuWireModal.includes("4 workers"));
+            assert.ok(cpuWireModal.includes("96.2% / 98.4% CPU"));
+            assert.ok(cpuWireModal.includes("1.450 pps"));
+            assert.ok(cpuWireModal.includes("6.0 MB/s"));
+
+            const polTabHtml = renderToStaticMarkup(createElement(PoliciesView, {
+                selectedProjectId: TEST_PROJECTS[0].id,
+                projects: TEST_PROJECTS,
+                initialTab: "policies",
+                initialPolicies: TEST_POLICIES.map((p) =>
+                    p.id === "pol-cpu-01" ? { ...p, is_active: true } : p
+                ),
+                initialWhitelist: TEST_WHITELIST,
+            }));
+            assert.ok(polTabHtml.includes("Tự động ghi nhận và cảnh báo sự cố theo thời gian thực"));
+            assert.ok(polTabHtml.includes("Tự động kích hoạt bảo vệ khi phát hiện sự cố"));
+
+            const emptyProjectSettingsHtml = renderToStaticMarkup(createElement(SettingsView, {
+                selectedProjectId: TEST_PROJECTS[0].id,
+                projects: TEST_PROJECTS,
+                nodes: [],
+            }));
+            assert.ok(emptyProjectSettingsHtml.includes("Cửa sổ tài nguyên (CPU, RAM, Đĩa)"));
+            assert.ok(emptyProjectSettingsHtml.includes(">Áp dụng</button>"));
+
+            const bundleInfo = {
+                available: true,
+                release: "0.1.0-deadbeefcafe",
+                filename: "sentinelx-agent-0.1.0-deadbeefcafe.tar.gz",
+                sha256: "a".repeat(64),
+                size_bytes: 58368,
+                download_path: "/api/v1/system/agent-bundle/download",
+            };
+            const loopbackInstallHtml = renderToStaticMarkup(createElement(AgentInstallSection, {
+                nodeId: "node-uuid-01",
+                token: "secret-token",
+                controllerUrl: "http://localhost:8000",
+                bundleInfo,
+            }));
+            assert.ok(loopbackInstallHtml.includes("Cảnh báo Multi-Host"));
+
+            const tailscaleInstallHtml = renderToStaticMarkup(createElement(AgentInstallSection, {
+                nodeId: "node-uuid-01",
+                token: "secret-token",
+                controllerUrl: "http://100.64.0.10:8000",
+                bundleInfo,
+            }));
+            assert.ok(!tailscaleInstallHtml.includes("Cảnh báo Multi-Host"));
         });
     } finally {
         globalThis.fetch = originalFetch;

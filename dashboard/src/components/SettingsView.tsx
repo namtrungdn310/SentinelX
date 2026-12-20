@@ -29,7 +29,6 @@ interface Props {
   selectedProjectId: string | null;
   projects: Project[];
   nodes: Node[];
-  onProfileApplied?: (newProfile: PresetProfileType) => void;
   onSettingsPersisted?: (nodeIds: string[], profile: PresetProfileType, updatedAt: string) => void;
   onNotify?: (toast: SecurityToastPayload) => void;
 }
@@ -71,7 +70,6 @@ export function SettingsView({
   selectedProjectId,
   projects,
   nodes,
-  onProfileApplied,
   onSettingsPersisted,
   onNotify,
 }: Props) {
@@ -180,22 +178,25 @@ export function SettingsView({
   }, [activeProfile]);
 
   const handleApplyPreset = async (profileId: PresetProfileType) => {
-    if (!selectedNode || applyingProfile) return;
+    if ((!selectedNode && !effectiveProjectId) || applyingProfile) return;
     try {
       setApplyingProfile(profileId);
       setSettingsError(null);
       const operatorEmail =
         authService.getCurrentUser()?.email || "operator@sentinelx.local";
-      const targetProjectId = selectedNode.project_id || effectiveProjectId;
+      const targetProjectId = selectedNode?.project_id || effectiveProjectId;
+      const shouldApplyProjectWide = applyToAllInProject || !selectedNode;
 
-      const saved = applyToAllInProject
+      const saved = shouldApplyProjectWide
         ? await updateProjectSettings(targetProjectId, profileId, operatorEmail)
         : await updateNodeSettings(selectedNode.id, profileId, operatorEmail);
 
       const now = saved.updated_at || new Date().toISOString();
-      if (applyToAllInProject) {
+      if (shouldApplyProjectWide) {
         setProjectSettings(saved);
-        setApplyToAllInProject(true);
+        if (availableNodes.length > 1) {
+          setApplyToAllInProject(true);
+        }
       } else {
         const allSame =
           availableNodes.length > 1 &&
@@ -206,22 +207,23 @@ export function SettingsView({
         setApplyToAllInProject(allSame);
       }
 
-      const updatedNodeIds = applyToAllInProject
+      const updatedNodeIds = shouldApplyProjectWide
         ? availableNodes.map((n) => n.id)
         : [selectedNode.id];
 
       onSettingsPersisted?.(updatedNodeIds, profileId, now);
       setActiveProfile(profileId);
       setLastUpdated(now);
-      onProfileApplied?.(profileId);
 
       const targetPreset = TELEMETRY_PRESETS[profileId];
       onNotify?.({
         id: `toast-settings-${profileId}`,
         type: "settings",
         title: "Cập nhật cấu hình thành công",
-        message: applyToAllInProject
-          ? `Đã áp dụng cấu hình [${targetPreset.name}] cho toàn bộ ${availableNodes.length} máy chủ trong ${currentProject?.name || "dự án"}.`
+        message: shouldApplyProjectWide
+          ? availableNodes.length > 0
+            ? `Đã áp dụng cấu hình [${targetPreset.name}] cho toàn bộ ${availableNodes.length} máy chủ trong ${currentProject?.name || "dự án"}.`
+            : `Đã lưu cấu hình mặc định [${targetPreset.name}] cho ${currentProject?.name || "dự án"}.`
           : `Đã áp dụng cấu hình [${targetPreset.name}] cho máy chủ ${selectedNode.hostname}.`,
       });
     } catch (err: unknown) {
@@ -269,7 +271,7 @@ export function SettingsView({
       </div>
 
       {/* 2. Window Monitoring - Split Resource vs Network */}
-      {selectedNode && (
+      {(selectedNode || effectiveProjectId) && (
         <div className="specs-split-container">
           {/* Nhóm 1: Cửa sổ Tài nguyên (CPU / RAM / Disk) */}
           <div className="spec-category-block">
@@ -374,7 +376,7 @@ export function SettingsView({
                   type="button"
                   className={`btn ${isActive ? "btn-outline active-btn" : "btn-primary"}`}
                   onClick={() => handleApplyPreset("balanced")}
-                  disabled={isActive || Boolean(applyingProfile) || !selectedNode}
+                  disabled={isActive || Boolean(applyingProfile) || (!selectedNode && !effectiveProjectId)}
                 >
                   {isApplying ? (
                     <>
@@ -422,7 +424,7 @@ export function SettingsView({
                   type="button"
                   className={`btn ${isActive ? "btn-outline active-btn" : "btn-primary"}`}
                   onClick={() => handleApplyPreset("high_sensitivity")}
-                  disabled={isActive || Boolean(applyingProfile) || !selectedNode}
+                  disabled={isActive || Boolean(applyingProfile) || (!selectedNode && !effectiveProjectId)}
                 >
                   {isApplying ? (
                     <>
@@ -470,7 +472,7 @@ export function SettingsView({
                   type="button"
                   className={`btn ${isActive ? "btn-outline active-btn" : "btn-primary"}`}
                   onClick={() => handleApplyPreset("resource_saving")}
-                  disabled={isActive || Boolean(applyingProfile) || !selectedNode}
+                  disabled={isActive || Boolean(applyingProfile) || (!selectedNode && !effectiveProjectId)}
                 >
                   {isApplying ? (
                     <>

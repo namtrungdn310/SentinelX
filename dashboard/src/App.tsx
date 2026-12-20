@@ -84,6 +84,7 @@ export function App() {
     createProject,
     updateProject,
     updateNode,
+    deleteNode,
     incidents,
     incidentRevision,
     defenseActions,
@@ -503,9 +504,7 @@ export function App() {
       </aside>
       <div className="app-workspace">
         <Header
-          projects={projects}
           selectedProject={effectiveSelectedProjectId}
-          onSelectProject={setSelectedProjectId}
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
           onSearchSubmit={() => navigate("hosts")}
@@ -571,14 +570,8 @@ export function App() {
               />
               <InfrastructureOverview
                 nodes={projectNodes}
-                projects={projects}
-                selectedProjectId={effectiveSelectedProjectId}
                 onStatusSelect={(status) => {
                   setStatusFacet(status);
-                  navigate("hosts");
-                }}
-                onProjectSelect={(projectId) => {
-                  setSelectedProjectId(projectId);
                   navigate("hosts");
                 }}
                 onInspectNode={handleSelectNode}
@@ -819,6 +812,14 @@ export function App() {
           node={detailNode}
           isOpen={Boolean(detailNode)}
           onClose={() => setDetailNodeId(null)}
+          onUpdateNode={updateNode}
+          onDeleteNode={async (idToDelete) => {
+            await deleteNode(idToDelete);
+            if (selectedNodeId === idToDelete) {
+              setSelectedNodeId(null);
+            }
+            setDetailNodeId(null);
+          }}
           onInspectMetrics={(node) => {
             setDetailNodeId(null);
             handleSelectNode(node);

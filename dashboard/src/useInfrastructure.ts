@@ -10,6 +10,7 @@ import {
   createProject as apiCreateProject,
   updateProject as apiUpdateProject,
   updateNode as apiUpdateNode,
+  deleteNode as apiDeleteNode,
 } from "./api";
 import { mergeEvents } from "./events";
 import type {
@@ -46,7 +47,6 @@ const EMPTY_SNAPSHOT: Snapshot = {
 export function useInfrastructure() {
   const [snapshot, setSnapshot] = useState<Snapshot>(EMPTY_SNAPSHOT);
   const [isRefreshing, setIsRefreshing] = useState(true);
-  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [chartRequest, setChartRequest] = useState<{
     nodeId: string;
@@ -56,9 +56,6 @@ export function useInfrastructure() {
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [incidentRevision, setIncidentRevision] = useState(0);
   const [defenseActions, setDefenseActions] = useState<DefenseAction[]>([]);
-  const activeBlocksCount = defenseActions.filter(
-    (a) => a.status === "APPLIED" && a.action_type === "BLOCK_IP_NFTABLES",
-  ).length;
   const [securityToasts, setSecurityToasts] = useState<SecurityToastPayload[]>([]);
 
   const requestId = useRef(0);
@@ -339,7 +336,6 @@ export function useInfrastructure() {
         events: mergeEvents(detections ?? [], previous.events),
         notableEvents: mergeEvents(detections ?? [], previous.notableEvents).slice(0, 50),
       }));
-      setHasLoadedOnce(true);
       if (detections === null || loadedIncidents === null || loadedDefenseActions === null) {
         setConnectionError(
           "Đã kết nối Controller nhưng một phần dữ liệu bảo mật chưa tải được. Nhấn Thử lại để đồng bộ.",
@@ -547,6 +543,7 @@ export function useInfrastructure() {
     nodeId: string,
     payload: {
       hostname?: string;
+      ip_address?: string;
       lb_role?: NodeLBRoleType;
       lb_backend_port?: number;
       lb_health_path?: string | null;
@@ -560,10 +557,23 @@ export function useInfrastructure() {
     return updated;
   };
 
+  const deleteNode = async (nodeId: string): Promise<void> => {
+    await apiDeleteNode(nodeId);
+    setSnapshot((prev) => {
+      const nextHistories = { ...prev.histories };
+      delete nextHistories[nodeId];
+      return {
+        ...prev,
+        nodes: prev.nodes.filter((n) => n.id !== nodeId),
+        histories: nextHistories,
+      };
+    });
+    setDefenseActions((prev) => prev.filter((a) => a.node_id !== nodeId));
+  };
+
   return {
     ...snapshot,
     isRefreshing,
-    hasLoadedOnce,
     connectionError,
     chartRequest,
     isConnected,
@@ -571,7 +581,6 @@ export function useInfrastructure() {
     incidents,
     incidentRevision,
     defenseActions,
-    activeBlocksCount,
     securityToasts,
     pushSecurityToast,
     dismissSecurityToast,
@@ -581,6 +590,7 @@ export function useInfrastructure() {
     createProject,
     updateProject,
     updateNode,
+    deleteNode,
     syncProjectIncidents,
     syncProjectDefenseActions,
     syncNodeSettings,

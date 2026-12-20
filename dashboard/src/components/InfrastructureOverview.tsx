@@ -1,16 +1,13 @@
 import { useState } from "react";
 import { ChevronRight } from "lucide-react";
-import type { Node, Project } from "../types";
+import type { Node } from "../types";
 import { formatCpuUsage, formatMemoryUsage, getNodeHardware, healthLabels, nodeHealth, validMetric } from "../presentation";
 import type { Health } from "../presentation";
 import { AttentionPanel } from "./AttentionPanel";
 
 interface Props {
   nodes: Node[];
-  projects?: Project[];
-  selectedProjectId?: string | null;
   onStatusSelect: (status: Health) => void;
-  onProjectSelect?: (projectId: string) => void;
   onInspectNode: (node: Node) => void;
   onOpenDetail: (node: Node) => void;
   onViewHosts: () => void;
