@@ -6,7 +6,7 @@ install:
 	uv sync --all-extras
 
 lint:
-	uv run ruff check src tests
+	uv run ruff check src tests scripts deploy lab
 
 typecheck:
 	uv run mypy src tests
@@ -15,8 +15,8 @@ test:
 	uv run pytest
 
 format:
-	uv run ruff format src tests
-	uv run ruff check --fix src tests
+	uv run ruff format src tests scripts deploy lab
+	uv run ruff check --fix src tests scripts deploy lab
 
 check: lint typecheck test
 
@@ -52,4 +52,4 @@ lab-reset:
 clean:
 	python -c "import shutil, pathlib; [shutil.rmtree(p, ignore_errors=True) for p in pathlib.Path('.').rglob('__pycache__')]"
 	python -c "import shutil, pathlib; [shutil.rmtree(p, ignore_errors=True) for p in pathlib.Path('.').glob('.*cache')]"
-	python -c "import shutil, pathlib; [shutil.rmtree(p, ignore_errors=True) for p in pathlib.Path('.').glob('*.egg-info')]"
+	python -c "import shutil, pathlib; [shutil.rmtree(p, ignore_errors=True) for p in pathlib.Path('.').rglob('*.egg-info')]"

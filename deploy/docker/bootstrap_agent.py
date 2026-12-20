@@ -34,7 +34,9 @@ async def _request_json(
                     raise RuntimeError(f"HTTP {response.status}")
                 if response.status >= 300:
                     detail = (await response.text())[:200]
-                    raise RuntimeError(f"Lab bootstrap {path} failed: HTTP {response.status}: {detail}")
+                    raise RuntimeError(
+                        f"Lab bootstrap {path} failed: HTTP {response.status}: {detail}"
+                    )
                 return response.status, await response.json(content_type=None)
         except (aiohttp.ClientError, TimeoutError, RuntimeError) as err:
             last_error = err
@@ -155,7 +157,9 @@ async def bootstrap(settings: AgentSettings) -> None:
                     },
                 )
             else:
-                await _request_json(client, settings, "POST", f"/projects/{project_id}/load-balancer/sync")
+                await _request_json(
+                    client, settings, "POST", f"/projects/{project_id}/load-balancer/sync"
+                )
 
         _, token = await _request_json(
             client, settings, "POST", f"/nodes/{node['node_id']}/enrollment-tokens", {}

@@ -1,19 +1,12 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # SentinelX Lab — Environment Reset Script
-# Stops containers, cleans up dynamic nodes and resets lab volumes.
+# Stops all profiled containers and resets lab volumes cleanly.
 # ==============================================================================
 
 set -euo pipefail
 
-echo "[*] Cleaning up dynamic SentinelX lab containers..."
-DYNAMIC_CONTAINERS=$(docker ps -aq --filter "label=sentinelx.lab.dynamic=true" || true)
-if [ -n "$DYNAMIC_CONTAINERS" ]; then
-  docker rm -f $DYNAMIC_CONTAINERS
-  echo "[+] Dynamic containers removed."
-fi
-
-echo "[*] Tearing down Docker Compose lab services..."
-docker compose down -v --remove-orphans
+echo "[*] Tearing down Docker Compose lab services across all profiles..."
+docker compose --profile core --profile lab --profile attack down -v --remove-orphans
 
 echo "[+] SentinelX Lab has been completely reset to a clean state."
