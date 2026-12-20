@@ -1,126 +1,91 @@
 # SentinelX
 
-> Nền tảng quản trị, giám sát, phát hiện bất thường và tự động bảo vệ hạ tầng máy chủ Linux/backend tập trung.
+Nền tảng quản trị, giám sát, phát hiện bất thường và tự động bảo vệ hạ tầng **Linux server / backend** tập trung theo mô hình đa máy chủ (Multi-Host).
 
-Dự án PBL4 — Hệ điều hành & Mạng máy tính.
-
----
-
-## 1. Runtimes chính
-
-- **`sentinelx_controller`**: Control plane trung tâm (FastAPI + asyncio, Modular Monolith).
-- **`sentinelx_agent`**: Daemon/service chạy nền trên các Linux node quản lý (Python background service).
-- **`sentinelx_lb`**: Custom HTTP reverse proxy / load balancer (Python + aiohttp).
-- **`dashboard`**: Web Management Dashboard (React + Vite + TypeScript).
+> **Trạng thái hiện tại**: Đã hoàn thiện toàn bộ **Foundation (F0–F14)** và **Core (M1–M8)**, **Core Reliability Hardening** (`0010`), **Dynamic Per-Project LB Control Plane** (`0011` / ADR-0007), **Dashboard SPA 10 màn hình**, và **Self-Service Agent Bundle**. Đang ở giai đoạn **QA mức 1 (Docker Compose)** trước khi chuyển sang **demo mức 2 (Multi-Host LAN / Tailscale)**.
 
 ---
 
-## 2. Quyết định kỹ thuật đã khóa (Locked Architecture)
+## 1. Thành phần & Công nghệ đã khóa
 
-- **Ngôn ngữ CORE**: Python 3.12 (Strict typing, async I/O, structured logging).
-- **Controller**: Modular Monolith (Package-by-feature: `system`, `projects`, `nodes`, `telemetry`, `detection`, `incidents`, `policy`, `defense`, `recovery`).
-- **Database**: PostgreSQL (SQLAlchemy 2.x, asyncpg, Alembic).
-- **Giao tiếp Agent → Controller**: REST/JSON Push model, batched telemetry.
-- **Giao tiếp Controller → Dashboard**: REST + WebSocket realtime.
-- **Network Collection**: Scapy/libpcap → Aggregated `NetworkFeature` (không lưu raw PCAP đại trà).
-- **Load Balancer**: Python + aiohttp HTTP Reverse Proxy (Round Robin + Least In-Flight, Active HTTP health check).
-- **Firewall & Automated Defense**: nftables. Controller quyết định (policy/defense action) → Agent thực thi (local safety validation & execution).
-- **PBL Environment**: Docker + Docker Compose.
-- **Tooling & Quality Gate**: Ruff, mypy, pytest + pytest-asyncio.
+| Thành phần | Công nghệ | Vai trò |
+|---|---|---|
+| Core Language & Env | **Python 3.12 + `uv`** | Quản lý dependency/lockfile thống nhất (`uv.lock`) |
+| Controller | **FastAPI + asyncio** (Modular Monolith) | REST API (`/api/v1`), WebSocket (`/api/v1/ws`), detection/policy/defense/recovery pipeline, LB control plane |
+| Database | **PostgreSQL 16** (SQLAlchemy 2.x async, `asyncpg`, Alembic) | Lưu trữ duy nhất của Controller (head: `0011_lb_control_plane`, 14 bảng) |
+| Agent Daemon | **Python Linux service** (`psutil`, `scapy`/`libpcap`, `nftables`) | Thu thập tài nguyên & đặc trưng mạng tổng hợp (không lưu raw PCAP), nhận lệnh & thực thi `nftables`/recovery |
+| Load Balancer | **Python + `aiohttp` HTTP Reverse Proxy** | Round Robin / Least In-Flight, active `/health` check, hot-sync từ Controller qua `/lb/admin/*` |
+| Dashboard | **React 19 + Vite 8 + TypeScript 6** (Nginx proxy trong Docker) | SPA quản trị realtime 10 trang (`#projects`, `#overview`, `#hosts`, `#load-balancer`, `#metrics`, `#events`, `#incidents`, `#defense`, `#policies`, `#settings`) |
+| Quality Gate | **Ruff + mypy (strict) + pytest + oxlint + Vite build** | Kiểm định backend, scripts, deploy, lab và frontend |
 
 ---
 
-## 3. Cấu trúc Monorepo
+## 2. Khởi chạy nhanh (Level 1 — Docker Compose Lab)
+
+```bash
+# 1. Core (PostgreSQL + Controller + Dashboard)
+docker compose --profile core up -d --build
+
+# 2. Full Lab (+ Load Balancer + 2 Backend Nodes + 2 Real Agents)
+docker compose --profile lab up -d --build
+
+# 3. Attack Simulator (thêm container traffic_sim)
+docker compose --profile attack up -d --build
+
+# Reset sạch toàn bộ container & volume (Bash / PowerShell)
+bash scripts/lab_reset.sh
+./scripts/lab_reset.ps1
+```
+
+### Cổng mặc định & Tài khoản demo
+
+| Dịch vụ | URL / Port | Ghi chú |
+|---|---|---|
+| Dashboard Web UI | `http://localhost:5174` | Đăng nhập demo: `admin@sentinelx.com` / `P@ssw0rd` (client-side SPA gate) |
+| Controller API | `http://localhost:8000` | Health: `/api/v1/system/health` · Ready: `/api/v1/system/ready` · OpenAPI: `/docs` |
+| Load Balancer | `http://localhost:8080` | Proxy đến `backend01` / `backend02` · Status: `/lb/status` |
+| PostgreSQL | `172.28.2.10:5432` (mạng nội bộ) | User/DB: `sentinelx` (xem `.env.example`) |
+
+---
+
+## 3. Cấu trúc repository
 
 ```text
 sentinelx/
-├── AGENTS.md               # Hướng dẫn bắt buộc cho AI coding assistants
-├── README.md               # Giới thiệu dự án và quickstart
-├── pyproject.toml          # Cấu hình dependencies, build, Ruff, mypy, pytest
-├── compose.yaml            # Docker Compose setup cho lab & local test
-├── Makefile                # Command shortcuts (make check, make test, etc.)
-├── .gitignore
-├── .env.example
-├── .editorconfig
-├── configs/                # Cấu hình runtime (YAML)
+├── configs/                # YAML cấu hình mẫu (controller.yaml, agent.example.yaml)
+├── dashboard/              # React + Vite + TypeScript SPA (10 views + scripts/check-ui.mjs)
+├── deploy/
+│   ├── agent/              # Trình cài systemd Linux (manage.py, service template)
+│   ├── core/               # Compose & Dockerfile QA cô lập cho tests/e2e/
+│   ├── docker/             # 6 Dockerfile + nginx.dashboard.conf + bootstrap_agent.py
+│   └── multihost/          # Template env cho triển khai đa máy (Level 2)
+├── docs/                   # Tài liệu kỹ thuật tập trung + docs/adr/ (0001–0007)
+├── lab/                    # Mock backend (app.py) & kịch bản tấn công (attack_scenarios.py)
+├── migrations/             # Alembic migrations (0001 -> 0011_lb_control_plane)
+├── scripts/                # build_agent_bundle.py, lab_reset.{sh,ps1}, test_agent_systemd.py
 ├── src/
-│   ├── sentinelx_common/       # Shared wire contracts, config/logging primitives
-│   ├── sentinelx_controller/   # Central control plane (Modular Monolith)
-│   ├── sentinelx_agent/        # Linux node agent daemon
-│   └── sentinelx_lb/           # Custom HTTP reverse proxy / load balancer
-├── dashboard/              # React + Vite + TypeScript SPA
-├── tests/                  # unit, integration, e2e tests
-├── migrations/             # Alembic database migrations
-├── lab/                    # PBL traffic/attack simulation lab
-├── deploy/                 # Dockerfile & systemd artifacts
-├── scripts/                # Utility & demo reset scripts
-└── docs/                   # Toàn bộ tài liệu kiến trúc & ADRs
+│   ├── sentinelx_common/   # Wire contracts, enums, YAML loader, logging, ensure_utc
+│   ├── sentinelx_controller/ # Modular monolith (9 modules + API v1 + DB/WS infra)
+│   ├── sentinelx_agent/    # Daemon, collectors, network capture, validator, executors
+│   └── sentinelx_lb/       # aiohttp reverse proxy, pool, balancer, health checker, admin API
+├── tests/                  # Unit, integration, và opt-in e2e live suites
+├── compose.yaml            # Docker Compose Level-1 (profiles: core, lab, attack)
+└── Makefile                # Lệnh dev/check/docker tiện dụng
 ```
 
 ---
 
-## 4. Lộ trình phát triển (Roadmap)
+## 4. Hệ thống tài liệu
 
-### Foundation Milestones
-- **F0 — Architecture Freeze** `(DONE)`
-- **F1 — Repository Bootstrap** `(DONE)`
-- **F2 — Config + Logging + Controller Skeleton** `(DONE)`
-- **F3 — Shared Contracts + IDs + Time** `(DONE)`
-- **F4 — PostgreSQL Foundation** `(DONE)`
-- **F5 — Project + Node Registry** `(DONE)`
-- **F6 — Agent Enrollment** `(DONE)`
-- **F7 — Mock Agent + Heartbeat** `(DONE)`
-- **F8 — Fake Metrics Vertical Slice** `(DONE)`
-- **F9 — Realtime WebSocket** `(DONE)`
-- **F10 — Dashboard Skeleton** `(DONE)`
-- **F11 — Docker PBL Lab** `(DONE)`
-- **F12 — Load Balancer Skeleton** `(DONE)`
-- **F13 — Health Check** `(DONE)`
-- **F14 — Multi-Host Acceptance** `(DONE — Foundation baseline)`
-- **FOUNDATION FREEZE** `(ACHIEVED)`
-
-### Core Business Logic Milestones (Sau Foundation Freeze)
-- **M1 — Real Resource Monitoring** `(Code + Agent deployment + automated acceptance DONE — 04/11/2026)`
-- **M2 — Network Collection + Aggregation** `(Code + automated acceptance DONE — 04/11/2026, chưa nghiệm thu LAN thực tế)`
-- **M3 — Resource Detection** `(Code có trên dev; tích hợp M2 và sửa lỗi batch/retry — 06/11/2026)`
-- **M4 — Network Detection**
-- **M5 — Incident + Policy**
-- **M6 — Defense Command Pipeline**
-- **M7 — nftables Executor**
-- **M8 — Recovery / Cooldown**
-- **CORE FREEZE**
-
-Chi tiết sửa lỗi, bằng chứng Windows/Linux/PostgreSQL và giới hạn nghiệm thu M1:
-[`docs/M1_RESOURCE_MONITORING.md`](docs/M1_RESOURCE_MONITORING.md).
-Agent Linux đã có bundle riêng, enrollment một lần, systemd service,
-update/rollback/uninstall: [`docs/AGENT_INSTALLATION.md`](docs/AGENT_INSTALLATION.md).
-M2 đã có capture Scapy/libpcap opt-in, cửa sổ trượt, lưu/query PostgreSQL và
-WebSocket: [`docs/M2_NETWORK_COLLECTION.md`](docs/M2_NETWORK_COLLECTION.md).
-Chưa có trang dashboard mạng riêng, detector hoặc firewall trong M2.
-M3 phát hiện bất thường CPU/RAM/disk từ metric M1. Chi tiết tích hợp M2/M3,
-migration và kiểm thử: [`docs/M2_M3_INTEGRATION.md`](docs/M2_M3_INTEGRATION.md).
-Demo M1 trên hai máy Linux/LAN thật chưa được xác nhận trong lượt kiểm tra này;
-không coi Docker single-host là bằng chứng thay thế cho demo mạng cuối kỳ.
-
----
-
-## 5. Tài liệu chi tiết
-
-Mời đọc các tài liệu tại thư mục [`docs/`](docs/):
-- [`docs/PROJECT_OVERVIEW.md`](docs/PROJECT_OVERVIEW.md)
-- [`docs/PBL4_ALIGNMENT.md`](docs/PBL4_ALIGNMENT.md)
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-- [`docs/TECH_STACK.md`](docs/TECH_STACK.md)
-- [`docs/REPOSITORY_STRUCTURE.md`](docs/REPOSITORY_STRUCTURE.md)
-- [`docs/DOMAIN_BOUNDARIES.md`](docs/DOMAIN_BOUNDARIES.md)
-- [`docs/FOUNDATION_ROADMAP.md`](docs/FOUNDATION_ROADMAP.md)
-- [`docs/CODING_STANDARDS.md`](docs/CODING_STANDARDS.md)
-- [`docs/TESTING_STRATEGY.md`](docs/TESTING_STRATEGY.md)
-- [`docs/SECURITY_SAFETY.md`](docs/SECURITY_SAFETY.md)
-- [`docs/API_CONTRACTS.md`](docs/API_CONTRACTS.md)
-- [`docs/DEFINITION_OF_DONE.md`](docs/DEFINITION_OF_DONE.md)
-- [`docs/DEMO_PLAN.md`](docs/DEMO_PLAN.md)
-- [`docs/DEV_SETUP.md`](docs/DEV_SETUP.md)
-- [`docs/GIT_WORKFLOW.md`](docs/GIT_WORKFLOW.md)
-- [`docs/AI_WORKFLOW.md`](docs/AI_WORKFLOW.md)
-- [`docs/adr/`](docs/adr/) (ADR 0001 -> 0006)
+| Tài liệu | Nội dung chính |
+|---|---|
+| [AGENTS.md](AGENTS.md) | Quy tắc coding, ranh giới kiến trúc và quality gate cho AI/dev |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Kiến trúc tổng thể, 9 module Controller, pipeline phòng thủ, LB control plane, realtime WS |
+| [docs/API_CONTRACTS.md](docs/API_CONTRACTS.md) | Toàn bộ 57 REST endpoints Controller, 6 LB routes, 12 WebSocket events, Command Protocol v2 |
+| [docs/DATABASE_SCHEMA.md](docs/DATABASE_SCHEMA.md) | ERD & schema 14 bảng PostgreSQL thực tế (head `0011_lb_control_plane`) |
+| [docs/SECURITY_SAFETY.md](docs/SECURITY_SAFETY.md) | Guardrails phòng thủ đa lớp, Linux capabilities, `nftables` ownership, trust boundary |
+| [docs/DOCKER_LAB.md](docs/DOCKER_LAB.md) | Kiến trúc mạng/container Level-1 Docker Compose & hướng dẫn kiểm thử thực tế |
+| [docs/AGENT_INSTALLATION.md](docs/AGENT_INSTALLATION.md) | Đóng gói, cài đặt & nâng cấp Agent Linux (`systemd`, `CAP_NET_RAW`, `CAP_NET_ADMIN`) |
+| [docs/LEVEL2_RUNBOOK.md](docs/LEVEL2_RUNBOOK.md) | Runbook demo mức 2 (2 Laptop + VMware Ubuntu + Tailscale Mesh) |
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Thiết lập môi trường dev (`uv` + Node), migrations, chuẩn code, testing & git workflow |
+| `docs/adr/` | 7 Architecture Decision Records (`0001`–`0007`) |

@@ -1,253 +1,154 @@
-# SentinelX — API & Wire Contract Conventions
+# SentinelX — API & Realtime Contracts
 
-> Đây là convention foundation. Endpoint/schema cụ thể được thêm theo milestone.
-
-## 1. API Versioning
-
-Controller REST API dùng prefix:
-
-```text
-/api/v1
-```
-
-System health:
-```text
-GET /api/v1/system/health
-```
+Tài liệu đồng bộ trực tiếp với OpenAPI của `sentinelx_controller` (**57 REST endpoints + 1 WebSocket**) và `sentinelx_lb` (**6 endpoints**).
 
 ---
 
-## 2. JSON Naming
+## 1. Quy ước chung & Xác thực
 
-Dùng `snake_case` nhất quán cho JSON giữa Python Agent và Controller.
-
-Frontend TypeScript có thể map hoặc sử dụng schema-generated types về sau.
-
----
-
-## 3. Time
-
-Internally:
-- UTC.
-
-API:
-- ISO 8601/RFC3339 timestamp.
-
-Ví dụ:
-```text
-2026-08-28T02:30:00Z
-```
-
-Phân biệt khi cần:
-- `observed_at`: thời điểm Agent quan sát;
-- `received_at`: thời điểm Controller nhận.
+- **Base URL Controller**: `/api/v1` (mọi timestamp dùng UTC ISO-8601).
+- **Agent Authentication**:
+  - Đăng ký ban đầu bằng `enrollment_token` một lần tại `POST /api/v1/nodes/enroll` → nhận `agent_id`.
+  - Mọi request heartbeat/telemetry/ACK tiếp theo xác thực qua cặp `(node_id, agent_id)`.
+  - ACK lệnh Command Protocol v2 bắt buộc kèm `delivery_token` do Controller cấp khi lease lệnh.
+- **Controller → LB Authentication**: Header `Authorization: Bearer <SENTINELX_LB_ADMIN_TOKEN>` (hoặc `X-SentinelX-LB-Token`).
+- **Operator REST (Dashboard)**: Chưa áp dụng server-side JWT/RBAC (phạm vi Phase 2 / M9); triển khai trong mạng quản trị tin cậy.
 
 ---
 
-## 4. IDs
+## 2. Controller REST Endpoints (`/api/v1`)
 
-Domain entities:
-- UUID.
+### System & Self-Service Bundle (4)
+| Method | Path | Mục đích |
+|---|---|---|
+| `GET` | `/api/v1/system/health` | Liveness probe |
+| `GET` | `/api/v1/system/ready` | Readiness probe (kiểm tra PostgreSQL) |
+| `GET` | `/api/v1/system/agent-bundle` | Metadata gói Agent (release, filename, sha256, size) |
+| `GET` | `/api/v1/system/agent-bundle/download` | Tải file `.tar.gz` Agent bundle |
 
-Examples:
-- `project_id`
-- `node_id`
-- `agent_id`
-- `event_id`
-- `incident_id`
-- `action_id`
+### Projects & Dynamic LB Control Plane (12)
+| Method | Path | Mục đích |
+|---|---|---|
+| `GET` | `/api/v1/projects` | Danh sách project |
+| `POST` | `/api/v1/projects` | Tạo project (có thể kèm `load_balancer` config) |
+| `GET` | `/api/v1/projects/{project_id}` | Chi tiết project |
+| `PATCH` | `/api/v1/projects/{project_id}` | Cập nhật tên, mô tả, cấu hình LB |
+| `GET` | `/api/v1/projects/{project_id}/settings` | Đọc preset telemetry/detection của project |
+| `PUT` | `/api/v1/projects/{project_id}/settings` | Cập nhật preset (`balanced`, `high_sensitivity`, `resource_saving`) |
+| `GET` | `/api/v1/projects/{project_id}/load-balancer` | Trạng thái live hợp nhất từ DB + `sentinelx_lb` |
+| `PUT` | `/api/v1/projects/{project_id}/load-balancer` | Lưu & đồng bộ cấu hình LB xuống proxy |
+| `PATCH` | `/api/v1/projects/{project_id}/load-balancer/algorithm` | Đổi thuật toán (`round_robin` / `least_in_flight`) |
+| `POST` | `/api/v1/projects/{project_id}/load-balancer/backends/{node_id}/state` | Bật/tắt (Drain) backend thủ công |
+| `POST` | `/api/v1/projects/{project_id}/load-balancer/sync` | Ép đồng bộ lại pool LB |
+| `POST` | `/api/v1/projects/{project_id}/policy/evaluate` | Đánh giá thử một `DetectionEvent` theo policy project |
 
-Telemetry rows có thể dùng DB numeric key nội bộ nhưng external identity vẫn dựa trên domain IDs.
+### Nodes, Enrollment & Heartbeat (11)
+| Method | Path | Mục đích |
+|---|---|---|
+| `GET` | `/api/v1/nodes` | Danh sách node (lọc `project_id`, `status`) |
+| `POST` | `/api/v1/nodes` | Đăng ký node (hỗ trợ `lb_role`, `lb_backend_port`, `lb_health_path`) |
+| `GET` | `/api/v1/nodes/{node_id}` | Chi tiết node |
+| `PATCH` | `/api/v1/nodes/{node_id}` | Cập nhật hostname/IP/LB role |
+| `DELETE` | `/api/v1/nodes/{node_id}` | Xóa node |
+| `PUT` | `/api/v1/nodes/{node_id}/settings` | Ghi đè preset telemetry/detection theo node |
+| `GET` | `/api/v1/nodes/{node_id}/enrollment-tokens` | Danh sách token đăng ký |
+| `POST` | `/api/v1/nodes/{node_id}/enrollment-tokens` | Cấp token một lần mới |
+| `POST` | `/api/v1/nodes/{node_id}/enrollment-tokens/{token_id}/revoke` | Thu hồi token |
+| `POST` | `/api/v1/nodes/enroll` | Agent đăng ký bằng `enrollment_token` → nhận `agent_id` |
+| `POST` | `/api/v1/nodes/heartbeat` | Heartbeat + đồng bộ chu kỳ telemetry + nhận lệnh Command Protocol v2 |
+
+### Telemetry (4)
+| Method | Path | Mục đích |
+|---|---|---|
+| `POST` | `/api/v1/telemetry/metrics` | Agent đẩy batch metric tài nguyên (`samples[]`) |
+| `GET` | `/api/v1/telemetry/nodes/{node_id}/metrics` | Truy vấn lịch sử metric tài nguyên |
+| `POST` | `/api/v1/telemetry/network-features` | Agent đẩy batch cửa sổ đặc trưng mạng (`windows[]`) |
+| `GET` | `/api/v1/telemetry/nodes/{node_id}/network-features` | Truy vấn lịch sử cửa sổ mạng |
+
+### Detection & Incidents (6)
+| Method | Path | Mục đích |
+|---|---|---|
+| `GET` | `/api/v1/detection-events` | Danh sách detection events (lọc `node_id`, `incident_id`, `severity`, thời gian) |
+| `GET` | `/api/v1/detection-events/{event_id}` | Chi tiết một detection event |
+| `GET` | `/api/v1/incidents` | Danh sách incident |
+| `GET` | `/api/v1/incidents/{incident_id}` | Chi tiết incident kèm danh sách events |
+| `PATCH` | `/api/v1/incidents/{incident_id}` | Cập nhật trạng thái (`RESOLVED`, `FALSE_POSITIVE`, ...) |
+| `DELETE` | `/api/v1/incidents/{incident_id}` | Xóa incident |
+
+### Policies & IP Whitelist (10)
+| Method | Path | Mục đích |
+|---|---|---|
+| `GET` | `/api/v1/defense-policies` | Danh sách policies |
+| `POST` | `/api/v1/projects/{project_id}/defense-policies` | Tạo policy mới |
+| `POST` | `/api/v1/projects/{project_id}/defense-policies/seed-defaults` | Khởi tạo bộ policy mặc định theo detector |
+| `GET` | `/api/v1/defense-policies/{policy_id}` | Chi tiết policy |
+| `PATCH` | `/api/v1/defense-policies/{policy_id}` | Sửa action/tham số/cooldown/duration/bật tắt |
+| `DELETE` | `/api/v1/defense-policies/{policy_id}` | Xóa policy |
+| `GET` | `/api/v1/projects/{project_id}/ip-whitelist` | Danh sách IP/CIDR whitelist |
+| `POST` | `/api/v1/projects/{project_id}/ip-whitelist` | Thêm IP/CIDR vào whitelist |
+| `DELETE` | `/api/v1/ip-whitelist/{whitelist_id}` | Xóa mục whitelist |
+| `GET` | `/api/v1/policy-decisions` | Lịch sử quyết định policy (audit snapshot) |
+
+### Defense & Recovery (9)
+| Method | Path | Mục đích |
+|---|---|---|
+| `GET` | `/api/v1/defense/actions` | Danh sách lệnh phòng thủ |
+| `POST` | `/api/v1/defense/actions` | Tạo lệnh thủ công (vd: Manual Block IP) |
+| `GET` | `/api/v1/defense/actions/{action_id}` | Chi tiết lệnh |
+| `POST` | `/api/v1/defense/actions/{action_id}/ack` | Agent báo kết quả thực thi (kèm `delivery_token`) |
+| `POST` | `/api/v1/defense/actions/{action_id}/cancel` | Hủy lệnh đang `PENDING`/`SENT` |
+| `GET` | `/api/v1/recovery/actions` | Danh sách recovery actions |
+| `GET` | `/api/v1/recovery/actions/{recovery_id}` | Chi tiết recovery action |
+| `POST` | `/api/v1/recovery/actions/{action_id}/revert` | Gỡ chặn thủ công cho một `defense_action` |
+| `POST` | `/api/v1/recovery/scan-expired` | Quét thủ công các block hết hạn `effective_until` |
+
+### Realtime Status (1)
+| Method | Path | Mục đích |
+|---|---|---|
+| `GET` | `/api/v1/ws/status` | Số kết nối WebSocket đang hoạt động |
 
 ---
 
-## 5. Correlation
+## 3. Load Balancer Endpoints (`sentinelx_lb`)
 
-HTTP request:
-- `X-Correlation-ID`.
-
-Pipeline events/actions phải carry correlation context khi phù hợp.
+| Method | Path | Auth | Mục đích |
+|---|---|---|---|
+| `GET` | `/health` | Public | Liveness của LB process |
+| `GET` | `/lb/status` | Public | Pool backends, algorithm, stats (`in_flight`, errors, `is_healthy`, `admin_enabled`) |
+| `PUT` | `/lb/admin/config` | Bearer token | Hot-replace pool membership & health check config |
+| `PATCH` | `/lb/admin/algorithm` | Bearer token | Đổi thuật toán cân bằng tải |
+| `POST` | `/lb/admin/backends/state` | Bearer token | Bật/tắt (drain) backend theo URL hoặc name |
+| `*` | `/{tail:.*}` | Public | Catch-all HTTP reverse proxy |
 
 ---
 
-## 6. Error shape
+## 4. WebSocket Realtime (`/api/v1/ws`)
 
-Khi bắt đầu public API error contract, giữ shape nhất quán, ví dụ:
+Mọi frame đều có dạng envelope:
 
 ```json
 {
-  "error": {
-    "code": "NODE_NOT_FOUND",
-    "message": "Node does not exist",
-    "correlation_id": "..."
-  }
+  "event": "metric_update",
+  "data": { },
+  "timestamp": "2026-12-20T00:00:00Z"
 }
 ```
 
-Không expose traceback nội bộ.
+12 loại event (`RealtimeEventType`):
+`metric_update`, `network_feature_update`, `node_status`, `detection_alert`, `incident_alert`, `incident_update`, `defense_action_created`, `defense_action_updated`, `defense_action_reverted`, `recovery_completed`, `ping`, `pong`.
 
 ---
 
-## 7. Telemetry batch principle
+## 5. Payload trọng yếu
 
-Không gửi mỗi metric bằng một HTTP request.
-
-Target shape ở F3/F8:
-
-```json
-{
-  "node_id": "...",
-  "sequence": 10,
-  "sent_at": "...",
-  "metrics": [
-    {
-      "observed_at": "...",
-      "cpu_pct": 42.5,
-      "memory_pct": 61.2
-    }
-  ]
-}
-```
-
-Schema cuối cùng được khóa khi triển khai F3.
-
-### M1 resource semantics (02/11/2026)
-
-The actual `/api/v1/telemetry/metrics` payload uses `samples` with
-`observed_at`, `cpu_percent`, `memory_percent`, `disk_percent`,
-`network_rx_bytes` and `network_tx_bytes` (see `MetricSample`).
-
-Integration checkpoint 06/11/2026: each metric `observed_at` must include a
-timezone (`Z` or an explicit offset), normalized to UTC; naive timestamps return
-422. Each batch contains 1..1000 samples. Existing Agents already send UTC.
-
-- CPU is sampled over a bounded 100ms window inside the Agent worker, independent
-  of thread-local psutil history. The configured interval is the wait between collections.
-- Disk is nullable: unreadable/missing mounts produce `null`, never a fabricated `0%`.
-- RX/TX are bytes between checks, not since boot, session totals or bytes/second.
-  Missing network counters and the first observation after a gap produce `null`;
-  the next observation uses the new baseline. Counter reset yields a nonnegative
-  zero delta and rebases. A measured zero remains valid data.
-- Preserve optional `null` through persistence, REST and WebSocket. No wire field
-  is added/renamed. The ORM no longer replaces missing byte fields with client-side
-  zero defaults; SQL columns already allow explicit NULL, so no migration is needed.
-- Fleet network KPI sums the latest available deltas per online host; their
-  timestamps and intervals may differ. This is not synchronized fleet throughput.
-- Project/node/telemetry DB dependencies use function scope: commit/rollback
-  finishes before a REST success response is sent. This prevents immediate
-  create-project → create-node → issue-token requests from racing uncommitted data.
-  Commit failure must return an error rather than a previously sent success.
-  The minimum FastAPI requirement is 0.121.0; the locked version remains unchanged.
-
----
-
-## 8. Agent command principle
-
-Command tương lai phải có:
-- `command_id`
-- target node
-- type
-- issued timestamp
-- expiry nếu cần
-- payload validated
-- acknowledgement/result
-
-Không triển khai command firewall thật trong Foundation.
-
----
-
-## 9. M2 network aggregate windows
-
-| Endpoint | Contract |
-|---|---|
-| `POST /api/v1/telemetry/network-features` | `NetworkBatchRequest` -> `NetworkBatchResponse` |
-| `GET /api/v1/telemetry/nodes/{node_id}/network-features` | `NetworkQueryResponse` |
-
-Wire definitions: `sentinelx_common/contracts/network.py`. POST contains UUID
-node_id/agent_id, sequence >=1, timezone-aware sent_at and 1..16 windows. Each
-window has a stable UUID, UTC start/end (duration <=300s), interface, up to 1024
-directional IP/protocol features, omitted_packets and skipped_windows. No raw
-packet/payload/PCAP fields are allowed. Feature counters include IP bytes,
-packets and TCP flag counts; bounded destination_ports has a truncation flag.
-
-Only enrolled node credentials may ingest. `(node_id, window_id)` is idempotent:
-retries return processed_count=0 for already stored windows and do not rebroadcast.
-New windows broadcast `network_feature_update`, with node_id, received_at and
-windows in data. This event is observation telemetry, not a detection/incident.
-The HTTP ingest paths for M1 metric_update, M2 network_feature_update and M3
-detection_alert now enqueue WebSocket delivery after the shared function-scoped
-transaction commits. Failed persistence/commit returns an error and does not
-broadcast these messages. Delivery is best effort, without a persistent outbox;
-query REST history after a disconnect. HTTP success confirms durable DB state,
-not delivery to every WebSocket subscriber.
-
-GET accepts timezone-aware start_time/end_time (filter window_end), limit 1..100
-(default 20); windows sort by window_end descending then window_id. Invalid UUID,
-naive timestamps, reversed time range or invalid limits return 422; missing node
-returns 404. Overlapping windows must not be summed as disjoint totals. An empty
-valid window differs from capture being unavailable/stale. See
-[M2_NETWORK_COLLECTION.md](M2_NETWORK_COLLECTION.md) for exact limits and privileges.
-
-## 10. M3 resource detection integration (06/11/2026)
-
-- `GET /api/v1/detection-events`: node_id, severity (`LOW`, `MEDIUM`, `HIGH`,
-  `CRITICAL`), timezone-aware start_time/end_time, limit 1..100 (default 50),
-  offset >=0. Reversed ranges, invalid UUID/severity or naive times return 422.
-- Response `total` counts all matching rows before pagination; `items` sorts by
-  detected_at descending then id. `GET /api/v1/detection-events/{event_id}` returns
-  one event (404 when absent, 422 when UUID is invalid).
-- `detection_alert` carries the persisted DetectionEventContract, including stable
-  `id`, node_id, detector_name, severity, details and detected_at. REST/WS consumers
-  deduplicate by event id. The dashboard restores the latest 50 events on initial
-  load/reconnect; this is recent history, not a complete audit export.
-- Each metric batch is sorted and evaluated sample by sample. Duplicate/late
-  observed_at values do not progress detector state, although M1 metric storage
-  itself still accepts duplicate rows. State, metric rows and new detection
-  events commit atomically; per-node PostgreSQL row locks serialize evaluations.
-- Default detection limits: 10 retained samples, 60s cooldown, 60s maximum gap,
-  24h maximum sample age and 30s future skew. Samples outside the age/skew limits
-  remain telemetry but do not affect detection; gaps reset consecutive counters.
-  See [M2/M3 integration](M2_M3_INTEGRATION.md) for migration and configuration.
-## CORE reliability — command protocol 2 (13/11/2026)
-
-Heartbeat có thêm `command_protocol_version` (1 hoặc 2, default 1),
-`supported_actions` và `executor_mode`. Chỉ Agent khai báo protocol 2 nhận command;
-Node response có `agent_capabilities` từ heartbeat gần nhất. API telemetry cũ vẫn hoạt động.
-
-Command có thêm `node_id`, `expires_at`, `delivery_token`. Retry giữ nguyên ID,
-payload và token. Agent ACK `POST /api/v1/defense/actions/{action_id}/ack` phải gửi:
-
-```json
-{
-  "action_id": "UUID của command",
-  "node_id": "UUID của node nhận lệnh",
-  "agent_id": "UUID identity đã enroll",
-  "delivery_token": "token trong command",
-  "status": "APPLIED",
-  "executed_at": "2026-11-13T10:00:00Z",
-  "execution_metadata": {"executor": "nftables"}
-}
-```
-
-Đây là schema minh họa, không phải receipt bằng chứng kernel. Trạng thái Agent được
-ACK: APPLIED, FAILED, SIMULATED, SKIPPED. PENDING/SENT/EXPIRED/CANCELLED/REVERTED
-là trạng thái Controller quản lý. APPLIED chỉ dành kết quả nftables thật;
-simulation/noop không được khai báo APPLIED. Replay receipt phải giữ nguyên nội dung.
-Defense response thêm `expires_at`, `applied_at`, `effective_until`, `attempts`,
-`execution_metadata`. Canonical block parameter: `duration_seconds` trong 1–86.400;
-alias `block_duration_seconds` được nhận nếu không mâu thuẫn canonical field.
-
-Endpoint bổ sung:
-
-- `POST /api/v1/defense/actions/{id}/cancel`: hủy PENDING chưa giao, idempotent;
-  SENT hoặc APPLIED trả 409. Gỡ APPLIED qua endpoint recovery hiện hữu.
-- `GET /api/v1/policy-decisions?node_id=UUID&limit=50&offset=0`: audit snapshots,
-  limit tối đa 200. Dry-run không ghi audit hoặc cooldown.
-
-Supported CORE action: BLOCK_IP_NFTABLES, UNBLOCK_IP_NFTABLES, ALERT_ONLY;
-auto-policy không được tạo UNBLOCK. Policy thêm `priority` (nhỏ được xét trước).
-NetworkFeature thêm `direction`: inbound/outbound/unknown, default unknown;
-auto-block yêu cầu bằng chứng inbound đủ điều kiện.
-
-Migration/nâng cấp phối hợp Controller–Agent, xử lý dữ liệu cũ và cách tái lập:
-[CORE hardening handover](CORE_HARDENING_HANDOVER.md).
+- **Metric Sample (`POST /api/v1/telemetry/metrics`)**:
+  - `node_id`, `agent_id`, `sequence`, `sent_at`, `samples[]`.
+  - Mỗi sample: `observed_at`, `cpu_percent`, `memory_percent`, `disk_percent` (nullable), `network_rx_bytes` (nullable), `network_tx_bytes` (nullable).
+  - `future_skew_seconds` mặc định `300` giây.
+- **Network Window (`POST /api/v1/telemetry/network-features`)**:
+  - `node_id`, `agent_id`, `sequence`, `sent_at`, `windows[]`.
+  - Mỗi window: `window_id` (idempotency theo `(node_id, window_id)`), `window_start`, `window_end`, `interface`, `features[]` (tổng hợp theo flow/source_ip, không có payload gói tin), `omitted_packets`, `skipped_windows`.
+- **Command Protocol v2 (`heartbeat` → `commands[]` → `ack`)**:
+  - Trạng thái lệnh: `PENDING` → `SENT` (có `leased_until`, `delivery_token`, `attempts`) → `APPLIED` | `SIMULATED` | `SKIPPED` | `FAILED` | `EXPIRED` | `CANCELLED` → `REVERTED`.
+  - `duration_seconds` bắt buộc trong `1..86400` (không cho phép chặn vĩnh viễn).
+  - `SUPPORTED_ACTIONS`: `BLOCK_IP_NFTABLES`, `UNBLOCK_IP_NFTABLES`, `ALERT_ONLY`, `RESTART_SERVICE`, `CLEAR_OS_CACHE`, `ADAPTIVE`.

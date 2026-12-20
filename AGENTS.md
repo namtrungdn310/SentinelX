@@ -1,179 +1,74 @@
-# SentinelX — AI Coding Instructions & System Prompt
+# SentinelX — AI Coding Instructions
 
-## 1. Smart Session Bootstrap & Selective Reading (Tối ưu Token)
+## 1. Selective Context Routing (Đọc đúng tài liệu theo task)
 
-Để **tiết kiệm token tối đa** nhưng vẫn **đảm bảo chất lượng và độ chính xác 100%**, AI **KHÔNG ĐƯỢC đọc tràn lan toàn bộ tài liệu**. Thay vào đó, AI phân loại task và đọc chọn lọc theo ma trận sau:
+Luôn đọc `AGENTS.md` trước. Sau đó chỉ đọc đúng file liên quan:
 
-### 1.1 Luôn đọc (Base Context - Siêu ngắn)
-1. `AGENTS.md` (File này — nắm vững locked stack, ranh giới và multi-host rule).
-2. Mục milestone tương ứng trong `docs/FOUNDATION_ROADMAP.md`.
-
-### 1.2 Đọc theo chuyên môn của từng Task (Task-Specific Routing)
-
-| Phân loại Task | Tài liệu cần đọc bổ sung |
+| Phân loại Task | Tài liệu cần đọc |
 |---|---|
-| **API, Wire Contracts, DTO, Enums** | `docs/API_CONTRACTS.md`, `docs/DOMAIN_BOUNDARIES.md` |
-| **Database, ORM, Migrations, Repositories** | `docs/DOMAIN_BOUNDARIES.md`, `docs/adr/0004-postgresql-core-storage.md` |
-| **Agent Daemon, Metric Collection, Linux OS** | `docs/ARCHITECTURE.md`, `docs/SECURITY_SAFETY.md`, `docs/PBL4_ALIGNMENT.md` |
-| **Load Balancer, Reverse Proxy, Health Check** | `docs/ARCHITECTURE.md`, `docs/adr/0005-http-load-balancer.md` |
-| **Detection, Policy, Defense Pipeline, Firewall** | `docs/SECURITY_SAFETY.md`, `docs/DOMAIN_BOUNDARIES.md`, `docs/adr/0006-*.md` |
-| **Frontend Dashboard (React/Vite)** | `docs/API_CONTRACTS.md`, `docs/TECH_STACK.md` |
-| **Testing, Quality Gate, CI** | `docs/TESTING_STRATEGY.md`, `docs/DEV_SETUP.md` |
-| **Git, Phân nhánh, Đồng bộ môi trường** | `docs/GIT_WORKFLOW.md`, `docs/DEV_SETUP.md` |
-| **Multi-Host Setup, Demo, Acceptance** | `docs/PBL4_ALIGNMENT.md`, `docs/DEMO_PLAN.md` |
+| **API, Wire Contracts, DTO, Enums, WS** | `docs/API_CONTRACTS.md`, `docs/ARCHITECTURE.md` |
+| **Database, ORM, Migrations, Repositories** | `docs/DATABASE_SCHEMA.md`, `docs/adr/0004-postgresql-core-storage.md` |
+| **Agent Daemon, Metrics, Network, Linux systemd** | `docs/ARCHITECTURE.md`, `docs/AGENT_INSTALLATION.md`, `docs/SECURITY_SAFETY.md` |
+| **Load Balancer, Health Check, Dynamic Sync** | `docs/ARCHITECTURE.md`, `docs/adr/0005-http-load-balancer.md`, `docs/adr/0007-dynamic-lb-control-plane.md` |
+| **Detection, Policy, Defense, nftables, Recovery** | `docs/SECURITY_SAFETY.md`, `docs/ARCHITECTURE.md`, `docs/adr/0006-defense-controller-decides-agent-executes.md` |
+| **Frontend Dashboard (`dashboard/`)** | `docs/API_CONTRACTS.md`, `docs/ARCHITECTURE.md` |
+| **Docker Level 1 Lab & Testing** | `docs/DOCKER_LAB.md`, `docs/DEVELOPMENT.md` |
+| **Level 2 Multi-Host Demo (LAN / Tailscale)** | `docs/LEVEL2_RUNBOOK.md`, `docs/AGENT_INSTALLATION.md` |
 
 ---
 
-## 2. SentinelX Product Definition
+## 2. Định nghĩa sản phẩm
 
-SentinelX là:
-
-> **Nền tảng quản trị, giám sát, phát hiện bất thường và tự động bảo vệ hạ tầng Linux server/backend tập trung.**
-
-SentinelX **KHÔNG PHẢI**:
-- Task Manager cho desktop;
-- Ứng dụng theo dõi PC cho end-user;
-- Website thông thường;
-- SDK nhúng vào source code ứng dụng của khách hàng;
-- Một IDS đơn lẻ hay Load Balancer đơn lẻ;
-- Hệ thống microservices enterprise phức tạp.
-
-**Người dùng chính**: System Administrator, DevOps Engineer, Infrastructure Operator.  
-**Hạ tầng quản lý**: Linux physical server, Linux VM, Cloud VM, VPS, Docker lab node.
+**SentinelX** là nền tảng quản trị, giám sát, phát hiện bất thường và tự động bảo vệ hạ tầng **Linux server / backend** tập trung (physical/VM/Cloud/VPS/Docker lab node).  
+**Không phải**: Task Manager desktop, SDK nhúng vào app khách hàng, IDS/LB đơn lẻ, hay hệ thống microservices phân tán phức tạp.
 
 ---
 
 ## 3. Quyết định kỹ thuật đã khóa (Locked Stack)
 
-| Thành phần | Quyết định kỹ thuật |
-|---|---|
-| Ngôn ngữ CORE | **Python 3.12** |
-| Package & Env Manager | **`uv`** (sử dụng `uv.lock`, `uv run`, `uv sync`) |
-| Controller Architecture | **Modular Monolith** (Package-by-feature) |
-| Controller Framework | **FastAPI + asyncio** |
-| Agent | **Python Linux background daemon/service** |
-| Frontend Dashboard | **React + Vite + TypeScript** (Authenticated SPA) |
-| Agent → Controller | **REST/JSON Push Model + Batched Telemetry** |
-| Controller → Dashboard | **REST (query) + WebSocket (realtime)** |
-| Database Storage | **PostgreSQL** (SQLAlchemy 2.x async, asyncpg, Alembic) |
-| Resource Monitoring | **psutil + `/proc`, `/sys`** |
-| Network Collection | **Scapy/libpcap → Aggregated `NetworkFeature`** (không lưu raw PCAP) |
-| Custom Load Balancer | **Python + aiohttp HTTP Reverse Proxy** (Round Robin + Least In-Flight) |
-| Health Check | **Active HTTP health check** (Ejection & Re-add) |
-| Firewall & Defense | **nftables** (Controller ra quyết định $\rightarrow$ Agent thực thi cục bộ) |
-| PBL Environment | **Docker + Docker Compose** |
-| Quality Gate | **Ruff + mypy (strict) + pytest** |
+- **Core**: Python 3.12 + `uv` (`uv.lock`, `uv sync`, `uv run`)
+- **Controller**: Modular Monolith (FastAPI + asyncio)
+- **Database**: PostgreSQL 16 (SQLAlchemy 2.x async, `asyncpg`, Alembic — head `0011_lb_control_plane`)
+- **Agent**: Python Linux daemon (`psutil`, `scapy`/`libpcap` → aggregated `NetworkFeature`, không lưu raw PCAP)
+- **Defense**: Controller ra quyết định → Agent xác thực an toàn cục bộ → thực thi `nftables` / recovery
+- **Load Balancer**: Python + `aiohttp` HTTP reverse proxy (Round Robin + Least In-Flight, active `/health`, hot-sync `/lb/admin/*`)
+- **Dashboard**: React 19 + Vite 8 + TypeScript 6 SPA (REST + WebSocket)
+- **Lab**: Docker + Docker Compose (profiles: `core`, `lab`, `attack`)
 
-> **CẤM TỰ Ý THÊM**: Microservices, Kafka, RabbitMQ, Redis, Kubernetes, TimescaleDB, InfluxDB, eBPF, Isolation Forest, Adaptive LB trước khi có ADR và phê duyệt chính thức.
+> **Cấm tự ý thêm** (trước khi có ADR): Microservices, Kafka, RabbitMQ, Redis, Kubernetes, TimescaleDB, InfluxDB, eBPF, Isolation Forest.
 
 ---
 
-## 4. Ràng buộc Multi-Host bắt buộc (Mandatory Multi-Host Rule)
+## 4. Quy tắc bắt buộc
 
-SentinelX là một networked multi-host system.
-
-AI **TUYỆT ĐỐI KHÔNG ĐƯỢC GIẢ ĐỊNH**:
-```text
-Controller Host == Agent Host
-LB Host == Backend Host
-All services == localhost
-All nodes == one Docker host
-```
-
-**Nguyên tắc**:
-- Mọi địa chỉ mạng (Controller bind host/port, Agent Controller URL, LB listen host/port, backend IP/port) **phải cấu hình được qua YAML / biến môi trường**.
-- `localhost` chỉ là default lúc dev. Không được hard-code `localhost` trong code logic.
-- Code phải chuyển từ chạy local sang chạy mạng LAN nhiều máy **chỉ bằng config, không sửa source code**.
+1. **Multi-Host**: Không bao giờ giả định `Controller Host == Agent Host == LB Host == localhost`. Mọi địa chỉ mạng phải cấu hình qua YAML hoặc env var (`SENTINELX_*`).
+2. **Modular Boundaries**:
+   - Controller gồm 9 module: `system`, `projects`, `nodes`, `telemetry`, `detection`, `incidents`, `policy`, `defense`, `recovery`.
+   - Module không import trực tiếp repository/ORM/private service của module khác.
+   - `sentinelx_common` chỉ chứa wire contracts, enums, config/logging primitives, shared helpers (`ensure_utc`, `network.py`).
+   - Phân biệt rõ Pydantic Wire Contract ≠ Domain logic ≠ SQLAlchemy ORM Model. Agent tuyệt đối không import Controller ORM.
+3. **Defense Pipeline**: Detector chỉ phát `DetectionEvent` — không gọi trực tiếp firewall. Mọi lệnh chặn phải qua Policy → Controller Authorization → Agent `LocalSafetyValidator` → `nftables` executor (có TTL `1..86400s` và action-UUID comment ownership).
+4. **Trạng thái lộ trình**:
+   - Foundation (`F0–F14`): **DONE**
+   - Core (`M1–M8`), Reliability Hardening (`0010`), Dynamic LB Control Plane (`0011`): **DONE**
+   - Giai đoạn hiện tại: **QA Docker Level 1 → Chuẩn bị Demo Multi-Host Level 2**
+5. **Git Workflow**: Không commit trực tiếp vào `main` / `dev`; luôn làm việc trên nhánh riêng tạo từ `dev`.
 
 ---
 
-## 5. Kỷ luật phân tầng & Ranh giới (Modular Boundaries)
-
-1. **Controller Package-by-Feature**:
-   - `modules/`: `system`, `projects`, `nodes`, `telemetry`, `detection`, `incidents`, `policy`, `defense`, `recovery`.
-   - Một module **không được import trực tiếp** repository/ORM/private service của module khác. Giao tiếp qua public interface hoặc domain/application event.
-2. **`sentinelx_common` không phải thùng rác**:
-   - Chỉ chứa: wire contracts, common IDs/enums, config primitives, logging primitives, shared helpers.
-   - Không chứa: ORM models, repositories, detection logic, collector, LB algorithms.
-3. **Phân biệt Contract vs Domain vs ORM**:
-   - Pydantic Wire Contract $\neq$ Domain Entity $\neq$ SQLAlchemy ORM Model.
-   - Agent **tuyệt đối không import** ORM model của Controller.
-4. **Luồng phòng thủ an toàn (Defense Pipeline)**:
-   - Detector phát hiện $\rightarrow$ phát `DetectionEvent`.
-   - Detector **không được gọi trực tiếp firewall**. Controller ra quyết định ủy quyền $\rightarrow$ Agent xác thực an toàn cục bộ $\rightarrow$ thực thi nftables.
-
----
-
-## 6. Lộ trình phát triển & Kỷ luật Milestone (Strict Scope)
-
-Mỗi lần chỉ triển khai **đúng một milestone**. Không làm trước milestone kế tiếp.
-
-```text
-F0  Architecture Freeze (DONE)
-F1  Repository Bootstrap (DONE)
-F2  Config + Logging + Controller Skeleton (DONE)
-F3  Shared Contracts + IDs + Time (DONE)
-F4  PostgreSQL Foundation (DONE)
-F5  Project + Node Registry (DONE)
-F6  Agent Enrollment (DONE)
-F7  Mock Agent + Heartbeat (DONE)
-F8  Fake Metrics Vertical Slice (DONE)
-F9  Realtime WebSocket (DONE)
-F10 Dashboard Skeleton (DONE)
-F11 Docker PBL Lab (DONE)
-F12 Load Balancer Skeleton (DONE)
-F13 Health Check (DONE)
-F14 Multi-Host Acceptance (DONE)
-FOUNDATION FREEZE (ACHIEVED)
-
-M1 Real Resource Monitoring
-M2 Network Collection
-M3 Resource Detection
-M4 Network Detection
-M5 Incident + Policy
-M6 Defense Command Pipeline
-M7 nftables
-M8 Recovery
-CORE FREEZE
-```
-
----
-
-## 7. Quy chuẩn Git & Phân nhánh (Git Workflow with `uv`)
-
-1. **Nhánh `main`**: Chỉ nhận PR từ `dev`. Không commit trực tiếp.
-2. **Nhánh `dev`**: Nhánh tích hợp chính. Không commit trực tiếp.
-3. **Nhánh làm việc**: Luôn tạo nhánh riêng từ `dev` (ví dụ `milestone/f3-shared-contracts` hoặc `feat/...`).
-4. **Môi trường**: Luôn dùng `uv sync --all-extras` và `uv run <command>`.
-
----
-
-## 8. Cấu trúc phản hồi bắt buộc cho mỗi Coding Task
-
-Mỗi lần triển khai, AI phải trả lời đầy đủ 12 mục:
-
-1. **## 1. Milestone**: Tên & mục tiêu.
-2. **## 2. Scope**: In scope / Out of scope rõ ràng.
-3. **## 3. Repository inspection**: File/folder hiện có liên quan.
-4. **## 4. Files to create/modify**: Bảng (File | Action | Responsibility).
-5. **## 5. Architecture notes**: Phân tích ranh giới & phụ thuộc.
-6. **## 6. Implementation**: Code hoàn chỉnh, không pseudo-code.
-7. **## 7. Commands**: Lệnh chạy và test bằng `uv`.
-8. **## 8. Expected result**: Output mong đợi.
-9. **## 9. Troubleshooting**: Dự phòng lỗi thực tế.
-10. **## 10. Checkpoint**: Checklist PASS/FAIL.
-11. **## 11. Stop**: Dừng lại, không tự làm milestone tiếp theo.
-
----
-
-## 9. Quality Gate bắt buộc
-
-Trước khi coi một milestone hoàn thành:
+## 5. Quality Gate bắt buộc
 
 ```bash
-uv run ruff check src tests
+uv run ruff check src tests scripts deploy lab
 uv run mypy src tests
 uv run pytest -v
 ```
 
-Tất cả phải **PASS 100%** (0 errors, 0 linter warnings).
+Với thay đổi ở `dashboard/`:
+
+```bash
+cd dashboard
+npm run lint
+npm run test:ui
+npm run build
+```
