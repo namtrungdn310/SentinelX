@@ -24,7 +24,7 @@ detection:
   cooldown_seconds: 60
   max_gap_seconds: 60
   max_sample_age_seconds: 86400
-  future_skew_seconds: 30
+  future_skew_seconds: 300
 safety:
   protected_cidrs: []
   command_ttl_seconds: 300

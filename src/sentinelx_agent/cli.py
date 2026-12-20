@@ -32,16 +32,28 @@ def checked_identity(settings: AgentSettings) -> AgentIdentity | None:
     return identity
 
 
-async def enroll(settings: AgentSettings, token: str) -> None:
+async def enroll(settings: AgentSettings, token: str, *, force: bool = False) -> None:
     """Enroll once, close HTTP resources and leave the daemon stopped."""
-    if checked_identity(settings) is not None:
-        raise ValueError("Already enrolled; existing identity was preserved")
+    if not force and checked_identity(settings) is not None:
+        raise ValueError(
+            "Already enrolled; existing identity was preserved (use --force to replace)"
+        )
     if not settings.node_id or not token.strip():
         raise ValueError("Enrollment requires node_id and a nonempty token")
+    backup: bytes | None = None
+    if force and settings.identity_path.is_file():
+        backup = settings.identity_path.read_bytes()
+        settings.identity_path.unlink(missing_ok=True)
     updated = settings.model_copy(update={"enrollment_token": token.strip()})
-    async with ControllerClient(updated.controller_url, updated.timeout_seconds) as client:
-        daemon = AgentDaemon(updated, client=client)
-        await daemon.bootstrap_identity()
+    try:
+        async with ControllerClient(updated.controller_url, updated.timeout_seconds) as client:
+            daemon = AgentDaemon(updated, client=client)
+            await daemon.bootstrap_identity()
+    except Exception:
+        if backup is not None and not settings.identity_path.exists():
+            settings.identity_path.parent.mkdir(parents=True, exist_ok=True)
+            settings.identity_path.write_bytes(backup)
+        raise
 
 
 async def run_daemon(settings: AgentSettings) -> None:
@@ -75,6 +87,11 @@ def main(argv: list[str] | None = None) -> int:
     check = commands.add_parser("check", help="Validate local configuration and identity")
     check.add_argument("--allow-unenrolled", action="store_true")
     registration = commands.add_parser("enroll", help="Enroll once without retaining the token")
+    registration.add_argument(
+        "--force",
+        action="store_true",
+        help="Replace an existing enrolled identity file after Controller re-provisioning",
+    )
     source = registration.add_mutually_exclusive_group()
     source.add_argument("--token-file", type=Path)
     source.add_argument("--token-stdin", action="store_true")
@@ -96,8 +113,8 @@ def main(argv: list[str] | None = None) -> int:
                         "enrolled": identity is not None,
                         "node_id": identity.node_id if identity else settings.node_id,
                         "collector": settings.telemetry_collector_type,
-                "network_capture_enabled": settings.network_capture_enabled,
-                "network_interface": settings.network_interface,
+                        "network_capture_enabled": settings.network_capture_enabled,
+                        "network_interface": settings.network_interface,
                         "controller_url": settings.controller_url,
                     }
                 )
@@ -109,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
                 token = sys.stdin.read(4096)
             else:
                 token = getpass.getpass("Enrollment token: ")
-            asyncio.run(enroll(settings, token))
+            asyncio.run(enroll(settings, token, force=bool(args.force)))
             print("Agent enrolled; identity saved. Enrollment token was not persisted.")
         else:
             asyncio.run(run_daemon(settings))

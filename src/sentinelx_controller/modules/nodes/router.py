@@ -83,6 +83,28 @@ async def update_node(
     return updated
 
 
+@router.delete(
+    "/{node_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a registered node and sync project Load Balancer pool",
+)
+async def delete_node(
+    node_id: str,
+    raw_request: Request,
+    service: Annotated[NodeService, Depends(get_node_service)],
+    project_service: Annotated[ProjectService, Depends(get_project_service)],
+) -> None:
+    deleted = await service.delete_node(node_id)
+    if deleted.lb_role == "lb_backend":
+        coordinator = ProjectLBCoordinator(
+            project_service=project_service,
+            node_service=service,
+            lb_admin_token=raw_request.app.state.settings.lb_admin_token,
+            default_lb_url=raw_request.app.state.settings.default_lb_url,
+        )
+        await coordinator.sync_project_lb(deleted.project_id)
+
+
 @router.post(
     "/enroll",
     response_model=AgentEnrollResponse,

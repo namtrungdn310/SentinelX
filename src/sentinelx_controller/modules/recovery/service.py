@@ -18,7 +18,9 @@ from sentinelx_controller.config import CoreSafetySettings
 from sentinelx_controller.infrastructure.realtime.hub import RealtimeHub
 from sentinelx_controller.infrastructure.realtime.publisher import CommittedPublisher
 from sentinelx_controller.modules.defense.service import DefenseService
+from sentinelx_controller.modules.detection.service import DetectionService
 from sentinelx_controller.modules.incidents.service import IncidentService
+from sentinelx_controller.modules.policy.service import PolicyService
 from sentinelx_controller.modules.recovery.models import RecoveryActionModel
 from sentinelx_controller.modules.recovery.repository import RecoveryRepository
 
@@ -32,10 +34,14 @@ class RecoveryService:
         realtime_hub: RealtimeHub | None = None,
         publisher: CommittedPublisher | None = None,
         safety: CoreSafetySettings | None = None,
+        policy_service: PolicyService | None = None,
+        detection_service: DetectionService | None = None,
     ) -> None:
         self._repo, self._defense = recovery_repo, defense_service
         self._incidents, self._hub, self._publisher = incident_service, realtime_hub, publisher
         self._safety = safety or CoreSafetySettings()
+        self._policy = policy_service
+        self._detection = detection_service
 
     def _to_response(self, model: RecoveryActionModel) -> RecoveryActionResponse:
         return RecoveryActionResponse(
@@ -105,7 +111,36 @@ class RecoveryService:
         recovery.command_id = uuid.UUID(child.id)
         recovery.next_retry_at = None
         await self._repo.save(recovery)
+        if reason == RecoveryReason.MANUAL_UNBLOCK and action.target_ip:
+            node_uuid = uuid.UUID(action.node_id)
+            if self._policy is not None:
+                await self._policy.reset_target_cooldown(
+                    node_uuid,
+                    action.target_ip,
+                    policy_id=action.policy_id,
+                )
+            if self._detection is not None:
+                await self._detection.reset_attacker_cooldown(node_uuid, action.target_ip)
         return self._to_response(recovery)
+
+    async def revert_incident_actions(self, incident_id: uuid.UUID) -> int:
+        """Cancel undelivered blocks and enqueue unblocks for APPLIED blocks on incident closure."""
+        actions = await self._defense.incident_actions(incident_id)
+        count = 0
+        for action in actions:
+            if action.action_type != "BLOCK_IP_NFTABLES":
+                continue
+            if action.status == "PENDING":
+                await self._defense.cancel_pending(uuid.UUID(action.id))
+                if self._detection is not None and action.target_ip:
+                    await self._detection.reset_attacker_cooldown(
+                        uuid.UUID(action.node_id), action.target_ip
+                    )
+                count += 1
+            elif action.status == "APPLIED":
+                await self.revert_defense_action(action.id, RecoveryReason.MANUAL_UNBLOCK)
+                count += 1
+        return count
 
     async def _failed(self, recovery: RecoveryActionModel, error: str) -> None:
         recovery.status = "FAILED"
@@ -181,9 +216,13 @@ class RecoveryService:
                     continue
                 if await self._defense.has_active_incident_actions(recovery.incident_id):
                     continue
+                quiet_since = max(
+                    ensure_utc(recovery.executed_at),
+                    now - timedelta(seconds=self._safety.recovery_quiet_seconds),
+                )
                 closed = await self._incidents.resolve_if_quiet(
                     recovery.incident_id,
-                    ensure_utc(recovery.executed_at),
+                    quiet_since,
                 )
                 if closed:
                     recovery.resolution_done = True
@@ -204,6 +243,15 @@ class RecoveryService:
             raise HTTPException(409, "ACK belongs to a stale recovery attempt")
         if status_val == "APPLIED":
             await self._defense.mark_reverted(uuid.UUID(original))
+            if (
+                recovery.reason == RecoveryReason.MANUAL_UNBLOCK.value
+                and unblock_action.target_ip
+                and self._detection is not None
+            ):
+                await self._detection.reset_attacker_cooldown(
+                    uuid.UUID(unblock_action.node_id),
+                    unblock_action.target_ip,
+                )
             recovery.status = "SUCCESS"
             recovery.executed_at = datetime.now(UTC)
             recovery.error_message, recovery.next_retry_at = None, None

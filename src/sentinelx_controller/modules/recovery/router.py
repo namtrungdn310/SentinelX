@@ -17,8 +17,12 @@ from sentinelx_controller.infrastructure.realtime.hub import RealtimeHub
 from sentinelx_controller.infrastructure.realtime.publisher import CommittedPublisher
 from sentinelx_controller.modules.defense.dependencies import get_defense_core
 from sentinelx_controller.modules.defense.service import DefenseService
-from sentinelx_controller.modules.incidents.router import get_incident_service
+from sentinelx_controller.modules.detection.router import get_detection_service
+from sentinelx_controller.modules.detection.service import DetectionService
+from sentinelx_controller.modules.incidents.dependencies import get_incident_service
 from sentinelx_controller.modules.incidents.service import IncidentService
+from sentinelx_controller.modules.policy.router import get_policy_service
+from sentinelx_controller.modules.policy.service import PolicyService
 from sentinelx_controller.modules.recovery.repository import RecoveryRepository
 from sentinelx_controller.modules.recovery.service import RecoveryService
 
@@ -32,6 +36,8 @@ def get_recovery_service(
     realtime_hub: Annotated[RealtimeHub, Depends(get_realtime_hub)],
     defense: Annotated[DefenseService, Depends(get_defense_core)],
     incidents: Annotated[IncidentService, Depends(get_incident_service)],
+    policy: Annotated[PolicyService, Depends(get_policy_service)],
+    detection: Annotated[DetectionService, Depends(get_detection_service)],
 ) -> RecoveryService:
     """Dependency providing RecoveryService."""
     recovery_repo = RecoveryRepository(session)
@@ -42,6 +48,8 @@ def get_recovery_service(
         realtime_hub=realtime_hub,
         publisher=CommittedPublisher(background_tasks, realtime_hub),
         safety=request.app.state.settings.safety,
+        policy_service=policy,
+        detection_service=detection,
     )
 
 

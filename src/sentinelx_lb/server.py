@@ -245,7 +245,6 @@ def create_app(settings: LBSettings | None = None) -> web.Application:
     app.router.add_put("/lb/admin/config", update_lb_config)
     app.router.add_patch("/lb/admin/algorithm", update_lb_algorithm)
     app.router.add_post("/lb/admin/backends/state", set_backend_state)
-    app.router.add_post("/lb/admin/backends/{identifier}/state", set_backend_state)
 
     # 2. Catch-all reverse proxy route (must be added last)
     app.router.add_route("*", "/{tail:.*}", proxy_dispatcher)

@@ -55,6 +55,22 @@ class DetectionService:
     async def incident_counts(self, ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
         return await self._repo.incident_counts(ids)
 
+    async def reset_attacker_cooldown(self, node_id: uuid.UUID, attacker_ip: str) -> None:
+        """Clear per-attacker detection cooldown when an operator manually unblocks an IP."""
+        cleaned = attacker_ip.strip()
+        if not cleaned:
+            return
+        record = await self._repo.lock_state(node_id)
+        raw_alerts = record.state.get("network_alerts")
+        if not isinstance(raw_alerts, dict) or not raw_alerts:
+            return
+        suffix = f":{cleaned}"
+        filtered = {k: v for k, v in raw_alerts.items() if not str(k).endswith(suffix)}
+        if len(filtered) != len(raw_alerts):
+            updated = dict(record.state)
+            updated["network_alerts"] = filtered
+            record.state = updated
+
     async def observed_quiet(
         self,
         incident_id: uuid.UUID,
@@ -66,13 +82,16 @@ class DetectionService:
         states = await self._repo.incident_states(incident_id)
         if not states:
             return False
+        max_stale = timedelta(seconds=max(90, self._engine._future_skew))
+        max_future = timedelta(seconds=max(60, self._engine._future_skew))
+        specific_key = "last_network_anomaly_at" if network else "last_resource_anomaly_at"
         for state in states:
             observed = state.get("network_observed_at" if network else "resource_observed_at")
-            anomaly = state.get("last_anomaly_at")
+            anomaly = state.get(specific_key) or state.get("last_anomaly_at")
             if not isinstance(observed, str) or not isinstance(anomaly, str):
                 return False
             timestamp = datetime.fromisoformat(observed)
-            if timestamp < now - timedelta(seconds=30) or timestamp > now + timedelta(seconds=30):
+            if timestamp < now - max_stale or timestamp > now + max_future:
                 return False
             if timestamp <= quiet_after or datetime.fromisoformat(anomaly) > quiet_after:
                 return False
@@ -128,13 +147,20 @@ class DetectionService:
         self,
         node_id: uuid.UUID,
         windows: list[NetworkWindow],
+        *,
+        profile: str | None = None,
     ) -> list[DetectionEventContract]:
         """Evaluate incoming network windows and emit events if attacks/anomalies detected."""
         if not windows:
             return []
 
         record = await self._repo.lock_state(node_id)
-        events, updated = self._engine.evaluate_network_state(node_id, windows, record.state)
+        events, updated = self._engine.evaluate_network_state(
+            node_id,
+            windows,
+            record.state,
+            profile=profile,
+        )
         if events:
             await self._repo.save_events(events)
         record.state = updated
@@ -172,6 +198,10 @@ class DetectionService:
         offset: int = 0,
     ) -> DetectionEventListResponse:
         """Query list of detection events with pagination and filters."""
+        if start_time is not None:
+            start_time = ensure_utc(start_time)
+        if end_time is not None:
+            end_time = ensure_utc(end_time)
         if start_time is not None and end_time is not None and start_time > end_time:
             raise HTTPException(422, "start_time must not be after end_time")
         node_uuid: uuid.UUID | None = None
@@ -219,7 +249,9 @@ class DetectionService:
             for m in models
         ]
 
-        total = await self._repo.count_events(node_uuid, severity, start_time, end_time)
+        total = await self._repo.count_events(
+            node_uuid, severity, start_time, end_time, incident_id=incident_uuid
+        )
         return DetectionEventListResponse(total=total, items=items)
 
     async def get_event(self, event_id_str: str) -> DetectionEventResponse:

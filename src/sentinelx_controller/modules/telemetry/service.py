@@ -18,6 +18,7 @@ from sentinelx_common.contracts.telemetry import (
     MetricQueryResponse,
     MetricSample,
 )
+from sentinelx_common.utils.network import extract_unicast_ip_cidr
 from sentinelx_common.utils.time import ensure_utc
 from sentinelx_controller.infrastructure.realtime.hub import RealtimeHub
 from sentinelx_controller.infrastructure.realtime.publisher import CommittedPublisher
@@ -26,6 +27,7 @@ from sentinelx_controller.modules.detection.service import DetectionService
 from sentinelx_controller.modules.incidents.service import IncidentService
 from sentinelx_controller.modules.nodes.service import NodeService
 from sentinelx_controller.modules.policy.service import PolicyService
+from sentinelx_controller.modules.projects.service import ProjectService
 from sentinelx_controller.modules.telemetry.repository import TelemetryRepository
 
 logger = logging.getLogger(__name__)
@@ -44,6 +46,9 @@ class TelemetryService:
         policy_service: PolicyService | None = None,
         publisher: CommittedPublisher | None = None,
         defense_service: DefenseService | None = None,
+        project_service: ProjectService | None = None,
+        controller_ip: str | None = None,
+        default_lb_cidr: str | None = None,
     ) -> None:
         self._telemetry_repo = telemetry_repo
         self._node_service = node_service
@@ -53,6 +58,9 @@ class TelemetryService:
         self._policy_service = policy_service
         self._publisher = publisher
         self._defense_service = defense_service
+        self._project_service = project_service
+        self._controller_ip = controller_ip
+        self._default_lb_cidr = default_lb_cidr
 
     async def ingest_metrics(self, request: MetricBatchRequest) -> MetricBatchResponse:
         """Validate agent credentials and persist incoming metric batch."""
@@ -126,11 +134,26 @@ class TelemetryService:
                     events=events,
                 )
                 if self._policy_service is not None:
+                    extra_protected = [
+                        c
+                        for c in (
+                            extract_unicast_ip_cidr(node_resp.ip_address),
+                            self._default_lb_cidr,
+                        )
+                        if c
+                    ]
+                    if self._project_service is not None:
+                        proj = await self._project_service.get_project(node_resp.project_id)
+                        proj_lb = extract_unicast_ip_cidr(proj.load_balancer.lb_url)
+                        if proj_lb and proj_lb not in extra_protected:
+                            extra_protected.append(proj_lb)
                     for inc, ev_list in correlated:
                         for ev in ev_list:
                             res = await self._policy_service.evaluate_event(
                                 project_id=project_uuid,
                                 event=ev,
+                                controller_ip=self._controller_ip,
+                                extra_protected_cidrs=extra_protected,
                             )
                             if (
                                 res.authorized
@@ -177,6 +200,15 @@ class TelemetryService:
                 detail="Invalid node UUID format",
             ) from err
 
+        if start_time is not None:
+            start_time = ensure_utc(start_time)
+        if end_time is not None:
+            end_time = ensure_utc(end_time)
+        if start_time is not None and end_time is not None and start_time > end_time:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="start_time must not be after end_time",
+            )
         # Verify node exists via public NodeService
         await self._node_service.get_node(node_id_str)
 

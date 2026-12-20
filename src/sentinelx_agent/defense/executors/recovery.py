@@ -64,12 +64,11 @@ class ServiceRecoveryExecutor(BaseDefenseExecutor):
     def __init__(
         self,
         command_runner: CommandRunner | None = None,
-        managed_services: list[str] | None = None,
         timeout_seconds: float = 10.0,
     ) -> None:
-        self._command_runner = command_runner or _default_command_runner
-        self._managed_services = set(managed_services) if managed_services else set()
-        self._timeout_seconds = timeout_seconds
+        self._command_runner: CommandRunner = command_runner or (
+            lambda cmd, stdin: _default_command_runner(cmd, stdin, timeout_seconds)
+        )
 
     async def execute(self, command: AgentCommandContract) -> ExecutionResult:
         if command.action_type == PolicyActionType.RESTART_SERVICE.value:

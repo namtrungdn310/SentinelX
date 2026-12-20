@@ -80,10 +80,54 @@ class ProjectService:
         if "description" in request.model_fields_set:
             model.description = (request.description or "").strip() or None
         if request.load_balancer is not None:
-            model.lb_config = request.load_balancer.model_dump(mode="json")
+            existing_raw = getattr(model, "lb_config", None) or {}
+            preserved_meta = (
+                {k: v for k, v in existing_raw.items() if str(k).startswith("_")}
+                if isinstance(existing_raw, dict)
+                else {}
+            )
+            model.lb_config = {
+                **request.load_balancer.model_dump(mode="json"),
+                **preserved_meta,
+            }
 
         saved = await self._repo.save(model)
         return self._to_response(saved)
+
+    async def get_telemetry_settings(self, project_id_str: str) -> dict[str, str] | None:
+        """Read persisted project-level telemetry preset metadata."""
+        p_uuid = self._parse_uuid(project_id_str)
+        model = await self._repo.get_by_id(p_uuid)
+        if model is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Project '{project_id_str}' not found",
+            )
+        raw_lb = getattr(model, "lb_config", None) or {}
+        if not isinstance(raw_lb, dict):
+            return None
+        meta = raw_lb.get("_telemetry_settings")
+        if isinstance(meta, dict):
+            return {str(k): str(v) for k, v in meta.items() if isinstance(v, str)}
+        return None
+
+    async def save_telemetry_settings(
+        self,
+        project_id_str: str,
+        settings_dict: dict[str, str],
+    ) -> None:
+        """Persist project-level telemetry preset metadata alongside LB config."""
+        p_uuid = self._parse_uuid(project_id_str)
+        model = await self._repo.get_by_id(p_uuid)
+        if model is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Project '{project_id_str}' not found",
+            )
+        raw_lb = dict(getattr(model, "lb_config", None) or {})
+        raw_lb["_telemetry_settings"] = dict(settings_dict)
+        model.lb_config = raw_lb
+        await self._repo.save(model)
 
     async def update_lb_config(
         self,
@@ -141,9 +185,14 @@ class ProjectService:
     @staticmethod
     def _to_response(model: ProjectModel) -> ProjectResponse:
         raw_lb = getattr(model, "lb_config", None) or {}
+        clean_lb = (
+            {k: v for k, v in raw_lb.items() if not str(k).startswith("_")}
+            if isinstance(raw_lb, dict)
+            else {}
+        )
         lb_cfg = (
-            ProjectLBConfigContract.model_validate(raw_lb)
-            if isinstance(raw_lb, dict) and raw_lb
+            ProjectLBConfigContract.model_validate(clean_lb)
+            if clean_lb
             else ProjectLBConfigContract()
         )
         return ProjectResponse(

@@ -54,9 +54,6 @@ def _resolve_dominant_process(
 class PolicyEngine:
     """Evaluate a snapshot without mutating shared process state."""
 
-    def clear_state(self) -> None:
-        """Compatibility hook: the evaluator owns no mutable cooldown state."""
-
     def evaluate(
         self,
         event: DetectionEventContract,

@@ -45,6 +45,34 @@ class PolicyRepository:
             query = query.with_for_update().execution_options(populate_existing=True)
         return (await self._session.execute(query)).scalar_one_or_none()
 
+    async def reset_target_cooldown(
+        self,
+        node_id: uuid.UUID,
+        target: str,
+        *,
+        project_id: uuid.UUID | None = None,
+        policy_id: str | None = None,
+    ) -> None:
+        """Clear last_authorized_at for (node_id, target) across matching policies."""
+        policies = await self.list_policies(project_id=project_id)
+        keys = {
+            hashlib.sha256(f"{node_id}:{policy.id}:{target}".encode()).hexdigest()
+            for policy in policies
+        }
+        if policy_id:
+            keys.add(hashlib.sha256(f"{node_id}:{policy_id}:{target}".encode()).hexdigest())
+        if not keys:
+            return
+        rows = (
+            await self._session.execute(
+                select(PolicyExecutionStateModel).where(PolicyExecutionStateModel.key.in_(keys))
+            )
+        ).scalars().all()
+        for row in rows:
+            row.last_authorized_at = None
+        if rows:
+            await self._session.flush()
+
     async def audit(self, decision: PolicyDecisionModel) -> None:
         self._session.add(decision)
         await self._session.flush()

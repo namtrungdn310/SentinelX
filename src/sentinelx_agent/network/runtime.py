@@ -4,10 +4,11 @@ import asyncio
 import logging
 import time
 from collections import deque
+from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sentinelx_agent.client import ControllerClient
+from sentinelx_agent.client import ControllerClient, ControllerClientError
 from sentinelx_agent.config import AgentSettings
 from sentinelx_agent.identity import AgentIdentity
 from sentinelx_agent.network.aggregation import SlidingWindowAggregator
@@ -25,16 +26,27 @@ async def wait_stop(stop: asyncio.Event, seconds: float) -> None:
 
 
 async def run_network(
-    settings: AgentSettings, identity: AgentIdentity, client: ControllerClient, stop: asyncio.Event
+    settings: AgentSettings,
+    identity: AgentIdentity,
+    client: ControllerClient,
+    stop: asyncio.Event,
+    *,
+    window_timing_getter: Callable[[], tuple[int, int]] | None = None,
 ) -> None:
     pending: deque[NetworkWindow] = deque(maxlen=16)
     sequence = 1
     retry = settings.retry_initial_delay_seconds
     while not stop.is_set():
+        reconfigure_immediately = False
+        window_seconds, step_seconds = (
+            window_timing_getter()
+            if window_timing_getter is not None
+            else (settings.network_window_seconds, settings.network_step_seconds)
+        )
         aggregator = SlidingWindowAggregator(
             settings.network_interface,
-            window_seconds=settings.network_window_seconds,
-            step_seconds=settings.network_step_seconds,
+            window_seconds=window_seconds,
+            step_seconds=step_seconds,
             max_groups=settings.network_max_groups,
             start_monotonic=time.monotonic(),
             start_utc=datetime.now(UTC),
@@ -47,10 +59,15 @@ async def run_network(
             except asyncio.CancelledError:
                 await start
                 raise
-            logger.info("Network capture active on interface=%s", settings.network_interface)
+            logger.info(
+                "Network capture active on interface=%s (window=%ds, step=%ds)",
+                settings.network_interface,
+                window_seconds,
+                step_seconds,
+            )
             retry = settings.retry_initial_delay_seconds
             while not stop.is_set():
-                await wait_stop(stop, settings.network_step_seconds)
+                await wait_stop(stop, step_seconds)
                 if stop.is_set():
                     break
                 if not capture.running:
@@ -70,6 +87,22 @@ async def run_network(
                     )
                     try:
                         await client.send_network(request)
+                    except ControllerClientError as error:
+                        if 400 <= error.status_code < 500 and error.status_code != 429:
+                            logger.error(
+                                "Network batch permanently rejected (HTTP %d: %s); "
+                                "dropping %d windows",
+                                error.status_code,
+                                error.message,
+                                len(batch),
+                            )
+                            for _ in batch:
+                                pending.popleft()
+                        else:
+                            logger.warning(
+                                "Network delivery failed (HTTP %d); windows retained",
+                                error.status_code,
+                            )
                     except Exception as error:
                         logger.warning(
                             "Network delivery failed (%s); windows retained", type(error).__name__
@@ -78,6 +111,19 @@ async def run_network(
                         for _ in batch:
                             pending.popleft()
                         sequence += 1
+                if window_timing_getter is not None:
+                    desired_window, desired_step = window_timing_getter()
+                    if (desired_window, desired_step) != (window_seconds, step_seconds):
+                        logger.info(
+                            "Network timing updated (%ds/%ds -> %ds/%ds); "
+                            "reinitializing window aggregator",
+                            window_seconds,
+                            step_seconds,
+                            desired_window,
+                            desired_step,
+                        )
+                        reconfigure_immediately = True
+                        break
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -90,6 +136,6 @@ async def run_network(
                 await asyncio.to_thread(capture.stop)
             except Exception as error:
                 logger.warning("Capture cleanup failed (%s)", type(error).__name__)
-        if not stop.is_set():
+        if not stop.is_set() and not reconfigure_immediately:
             await wait_stop(stop, retry)
             retry = min(retry * settings.retry_backoff_factor, settings.retry_max_delay_seconds)

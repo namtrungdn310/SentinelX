@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from datetime import UTC, datetime
 
 import aiohttp
@@ -9,7 +10,6 @@ import psutil
 
 from sentinelx_agent.client import ControllerClient, ControllerClientError
 from sentinelx_agent.collectors.base import MetricCollector
-from sentinelx_agent.collectors.fake import FakeMetricGenerator
 from sentinelx_agent.collectors.real import RealResourceCollector
 from sentinelx_agent.config import AgentSettings
 from sentinelx_agent.defense.processor import CommandProcessor
@@ -39,13 +39,11 @@ class AgentDaemon:
         )
         self._owns_client = client is None
 
-        # Khởi tạo Collector linh hoạt: ưu tiên injected collector -> sau đó kiểm tra config
-        if collector is not None:
-            self._collector: MetricCollector = collector
-        elif settings.telemetry_collector_type.lower() == "fake":
-            self._collector = FakeMetricGenerator()
-        else:
-            self._collector = RealResourceCollector(disk_path=settings.telemetry_disk_path)
+        self._collector: MetricCollector = (
+            collector
+            if collector is not None
+            else RealResourceCollector(disk_path=settings.telemetry_disk_path)
+        )
 
         self._batcher = batcher if batcher is not None else TelemetryBatcher()
         self._command_processor = command_processor or CommandProcessor(settings=self.settings)
@@ -53,7 +51,13 @@ class AgentDaemon:
         self._stop_event = asyncio.Event()
         self._telemetry_sequence: int = 1
         self._runtime_telemetry_interval: float = float(settings.telemetry_interval_seconds)
+        self._runtime_network_window_seconds: int = int(settings.network_window_seconds)
+        self._runtime_network_step_seconds: int = int(settings.network_step_seconds)
         self._hardware_info = self._collect_hardware_info()
+
+    def _get_network_timing(self) -> tuple[int, int]:
+        """Return active (window_seconds, step_seconds) synced from Controller heartbeats."""
+        return (self._runtime_network_window_seconds, self._runtime_network_step_seconds)
 
     def _collect_hardware_info(self) -> dict[str, int] | None:
         """Read static host CPU, RAM, and disk capacities cleanly."""
@@ -192,6 +196,7 @@ class AgentDaemon:
                             self._identity,
                             self._client,
                             self._stop_event,
+                            window_timing_getter=self._get_network_timing,
                         )
                     )
                 )
@@ -231,6 +236,13 @@ class AgentDaemon:
                 next_interval = float(resp.next_interval_seconds)
                 if resp.telemetry_interval_seconds is not None:
                     self._runtime_telemetry_interval = float(resp.telemetry_interval_seconds)
+                if (
+                    resp.network_window_seconds is not None
+                    and resp.network_step_seconds is not None
+                    and resp.network_window_seconds >= resp.network_step_seconds >= 1
+                ):
+                    self._runtime_network_window_seconds = int(resp.network_window_seconds)
+                    self._runtime_network_step_seconds = int(resp.network_step_seconds)
                 logger.debug(
                     "Heartbeat acknowledged (seq=%d, next_interval=%.1fs, commands=%d)",
                     sequence - 1,
@@ -274,6 +286,8 @@ class AgentDaemon:
             type(self._collector).__name__,
         )
 
+        last_flush_monotonic = time.monotonic()
+
         while not self._stop_event.is_set():
             try:
                 await asyncio.wait_for(
@@ -294,7 +308,11 @@ class AgentDaemon:
                 continue
             self._batcher.add(sample)
 
-            if self._batcher.is_ready(self.settings.telemetry_batch_size):
+            now_mono = time.monotonic()
+            should_flush = self._batcher.is_ready(self.settings.telemetry_batch_size) or (
+                len(self._batcher) > 0 and (now_mono - last_flush_monotonic) >= 15.0
+            )
+            if should_flush:
                 samples_to_send = self._batcher.drain(self.settings.telemetry_batch_size)
                 batch_req = MetricBatchRequest(
                     node_id=self._identity.node_id,
@@ -306,6 +324,7 @@ class AgentDaemon:
                 try:
                     resp = await self._client.send_metrics(batch_req)
                     self._telemetry_sequence += 1
+                    last_flush_monotonic = time.monotonic()
                     current_delay = self.settings.retry_initial_delay_seconds
                     logger.debug(
                         "Telemetry batch acknowledged (seq=%d, processed=%d)",

@@ -169,10 +169,13 @@ class DetectionRepository:
         severity: str | None,
         start_time: datetime | None,
         end_time: datetime | None,
+        incident_id: uuid.UUID | None = None,
     ) -> int:
         statement = select(func.count()).select_from(DetectionEventModel)
         if node_id is not None:
             statement = statement.where(DetectionEventModel.node_id == node_id)
+        if incident_id is not None:
+            statement = statement.where(DetectionEventModel.incident_id == incident_id)
         if severity is not None:
             statement = statement.where(DetectionEventModel.severity == severity.upper())
         if start_time is not None:

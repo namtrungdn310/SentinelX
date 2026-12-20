@@ -24,12 +24,6 @@ class RecoveryStatus(StrEnum):
     FAILED = "FAILED"
 
 
-class RecoveryActionType(StrEnum):
-    """Types of recovery actions."""
-
-    UNBLOCK_IP_NFTABLES = "UNBLOCK_IP_NFTABLES"
-
-
 class RecoveryActionResponse(SentinelXBaseModel):
     """Representation of a persisted recovery action."""
 

@@ -85,7 +85,22 @@ class CommandProcessor:
     ) -> CommandAckResponse | None:
         try:
             response = await client.ack_defense_action(request.action_id, request)
-        except (ControllerClientError, aiohttp.ClientError, TimeoutError, OSError) as error:
+        except ControllerClientError as error:
+            if error.status_code in {400, 404, 409, 422}:
+                logger.error(
+                    "ACK permanently rejected for command %s (HTTP %d: %s); retiring receipt",
+                    request.action_id,
+                    error.status_code,
+                    error.message,
+                )
+                await asyncio.to_thread(self.journal.acknowledge, request.action_id)
+                return None
+            logger.warning(
+                "ACK pending for command %s (HTTP %d)", request.action_id, error.status_code
+            )
+            await asyncio.to_thread(self.journal.defer_ack, request.action_id)
+            return None
+        except (aiohttp.ClientError, TimeoutError, OSError) as error:
             logger.warning(
                 "ACK pending for command %s (%s)", request.action_id, type(error).__name__
             )

@@ -387,23 +387,47 @@ class PolicyService:
 
     # ─── EVALUATION ───
 
+    async def reset_target_cooldown(
+        self,
+        node_id: uuid.UUID,
+        target: str,
+        *,
+        project_id: uuid.UUID | None = None,
+        policy_id: str | None = None,
+    ) -> None:
+        """Reset policy duplicate/cooldown suppression when an IP block is reverted/cancelled."""
+        cleaned = target.strip()
+        if not cleaned:
+            return
+        await self._repo.reset_target_cooldown(
+            node_id=node_id,
+            target=cleaned,
+            project_id=project_id,
+            policy_id=policy_id,
+        )
+
     async def evaluate_event(
         self,
         project_id: uuid.UUID,
         event: DetectionEventContract,
         controller_ip: str | None = None,
         *,
+        extra_protected_cidrs: list[str] | None = None,
         dry_run: bool = False,
     ) -> PolicyEvaluationResult:
         """Đánh giá sự kiện và kiểm tra quy tắc phòng thủ."""
         policies = await self._repo.list_policies(project_id=project_id)
         whitelists = await self._repo.list_whitelist(project_id=project_id)
+        effective_protected = list(self._protected_cidrs)
+        for cidr in extra_protected_cidrs or []:
+            if cidr and cidr not in effective_protected:
+                effective_protected.append(cidr)
         result = self._engine.evaluate(
             event=event,
             policies=policies,
             whitelists=whitelists,
             controller_ip=controller_ip,
-            protected_cidrs=self._protected_cidrs,
+            protected_cidrs=effective_protected,
         )
         if result.policy_id is not None:
             state = await self._repo.cooldown(
@@ -418,7 +442,7 @@ class PolicyService:
                 whitelists,
                 controller_ip,
                 last_authorized_at=state.last_authorized_at if state else None,
-                protected_cidrs=self._protected_cidrs,
+                protected_cidrs=effective_protected,
             )
             if state is not None and not dry_run and result.authorized and result.is_auto_execute:
                 state.last_authorized_at = datetime.now(UTC)
@@ -433,7 +457,7 @@ class PolicyService:
                         "policies": [
                             self._to_policy_response(p).model_dump(mode="json") for p in policies
                         ],
-                        "protected_cidrs": self._protected_cidrs,
+                        "protected_cidrs": effective_protected,
                         "whitelists": [w.ip_or_cidr for w in whitelists],
                     },
                 )

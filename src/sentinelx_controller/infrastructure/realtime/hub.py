@@ -2,8 +2,6 @@
 
 import asyncio
 import logging
-from datetime import UTC, datetime
-from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
 
@@ -91,12 +89,3 @@ class RealtimeHub:
             logger.info("Pruned %d dead WebSocket connections.", len(failed_sockets))
 
         return success_count
-
-    async def broadcast_event(self, event: str, data: dict[str, Any]) -> int:
-        """Convenience helper to broadcast event by name and payload dictionary."""
-        msg = RealtimeMessage(
-            event=event,
-            data=data,
-            timestamp=datetime.now(UTC),
-        )
-        return await self.broadcast(msg)

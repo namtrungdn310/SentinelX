@@ -59,11 +59,14 @@ def test_backend_pool_from_configs_and_lookup() -> None:
     assert pool.backends[0].name == "primary"
     assert pool.backends[1].name == "backend-2"
 
-    found = pool.get_by_url("http://10.0.1.10:8000")
+    found = pool.get_by_identifier("http://10.0.1.10:8000")
     assert found is not None
     assert found.name == "primary"
 
-    not_found = pool.get_by_url("http://10.0.99.99:8000")
+    found_by_name = pool.get_by_identifier("primary")
+    assert found_by_name is found
+
+    not_found = pool.get_by_identifier("http://10.0.99.99:8000")
     assert not_found is None
 
 

@@ -1,11 +1,13 @@
 """Settings and configuration for Controller."""
 
 import ipaddress
+import json
 import os
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
+from urllib.parse import quote_plus
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -48,7 +50,7 @@ class DetectionSettings(BaseModel):
     cooldown_seconds: int = Field(default=60, ge=0, le=3600)
     max_gap_seconds: int = Field(default=60, ge=1, le=3600)
     max_sample_age_seconds: int = Field(default=86400, ge=1, le=604800)
-    future_skew_seconds: int = Field(default=30, ge=0, le=300)
+    future_skew_seconds: int = Field(default=300, ge=0, le=3600)
     network_state_max_entries: int = Field(default=2048, ge=16, le=10000)
     network_state_ttl_seconds: int = Field(default=3600, ge=60, le=86400)
 
@@ -88,6 +90,8 @@ class ControllerSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="SENTINELX_",
         env_nested_delimiter="__",
+        env_file=".env",
+        env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
     )
@@ -123,6 +127,62 @@ class ControllerSettings(BaseSettings):
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     database: DatabaseSettings = Field(default_factory=DatabaseSettings)
     detection: DetectionSettings = Field(default_factory=DetectionSettings)
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def parse_cors_origins(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return ["*"]
+            if stripped.startswith("["):
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, list):
+                        return [str(item).strip() for item in parsed if str(item).strip()]
+                except ValueError:
+                    pass
+            return [part.strip() for part in stripped.split(",") if part.strip()]
+        return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def apply_flat_env_fallbacks(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        merged = dict(data)
+        db_raw = merged.get("database")
+        has_explicit_db_url = (
+            isinstance(db_raw, DatabaseSettings)
+            or (isinstance(db_raw, dict) and bool(db_raw.get("url")))
+        )
+        flat_db_keys = (
+            "SENTINELX_DB_USER",
+            "SENTINELX_DB_PASSWORD",
+            "SENTINELX_DB_HOST",
+            "SENTINELX_DB_PORT",
+            "SENTINELX_DB_NAME",
+        )
+        if not has_explicit_db_url and any(os.getenv(k) for k in flat_db_keys):
+            user = quote_plus(os.getenv("SENTINELX_DB_USER", "sentinelx"))
+            password = quote_plus(os.getenv("SENTINELX_DB_PASSWORD", "sentinelx_password"))
+            host = os.getenv("SENTINELX_DB_HOST", "localhost").strip()
+            port = os.getenv("SENTINELX_DB_PORT", "5432").strip()
+            name = os.getenv("SENTINELX_DB_NAME", "sentinelx").strip()
+            db_dict = dict(db_raw) if isinstance(db_raw, dict) else {}
+            db_dict["url"] = f"postgresql+asyncpg://{user}:{password}@{host}:{port}/{name}"
+            merged["database"] = db_dict
+
+        srv_raw = merged.get("server")
+        if not isinstance(srv_raw, ServerSettings):
+            srv_dict = dict(srv_raw) if isinstance(srv_raw, dict) else {}
+            if "host" not in srv_dict and os.getenv("SENTINELX_CONTROLLER_HOST"):
+                srv_dict["host"] = os.environ["SENTINELX_CONTROLLER_HOST"].strip()
+            if "port" not in srv_dict and os.getenv("SENTINELX_CONTROLLER_PORT"):
+                srv_dict["port"] = int(os.environ["SENTINELX_CONTROLLER_PORT"].strip())
+            if srv_dict:
+                merged["server"] = srv_dict
+        return merged
 
     @classmethod
     def settings_customise_sources(

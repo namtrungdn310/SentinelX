@@ -16,7 +16,6 @@ from sentinelx_controller.app import create_app
 from sentinelx_controller.config import ControllerSettings, DatabaseSettings
 from sentinelx_controller.infrastructure.database.base import Base
 from sentinelx_controller.infrastructure.database.session import get_db_session
-from sentinelx_controller.modules.policy.service import get_policy_engine
 
 
 @pytest.fixture
@@ -104,9 +103,6 @@ async def test_m4_end_to_end_network_telemetry_detection_incident_policy_flow(
         )
         assert enroll_res.status_code == 200
         agent_id = enroll_res.json()["agent_id"]
-
-        # Reset policy engine state
-        get_policy_engine().clear_state()
 
         # 2. Configure defense policy for SYN Flood
         pol_res = await client.post(

@@ -188,14 +188,6 @@ class BackendPool:
         """Return all healthy, admin-enabled backends available for routing."""
         return [b for b in self.backends if b.is_healthy and b.admin_enabled]
 
-    def get_by_url(self, url: str) -> Backend | None:
-        """Lookup a specific backend by its base URL."""
-        cleaned = url.strip().rstrip("/")
-        for b in self.backends:
-            if b.url == cleaned:
-                return b
-        return None
-
     def get_by_identifier(self, identifier: str) -> Backend | None:
         """Lookup a backend by exact URL or human-readable name."""
         cleaned = identifier.strip().rstrip("/")

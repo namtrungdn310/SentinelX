@@ -1,5 +1,6 @@
 """Ordered resource evaluation, replay cursors and serializable detection state."""
 
+import logging
 import uuid
 from collections import deque
 from datetime import UTC, datetime
@@ -16,6 +17,8 @@ from sentinelx_controller.modules.detection.detectors.network_base import BaseNe
 from sentinelx_controller.modules.detection.detectors.port_scan import PortScanDetector
 from sentinelx_controller.modules.detection.detectors.syn_flood import SynFloodDetector
 from sentinelx_controller.modules.detection.detectors.traffic_spike import TrafficSpikeDetector
+
+logger = logging.getLogger(__name__)
 
 
 class DetectionEngine:
@@ -50,6 +53,8 @@ class DetectionEngine:
             max_sample_age_seconds,
             future_skew_seconds,
         )
+        self._detectors_custom = detectors is not None
+        self._network_detectors_custom = network_detectors is not None
         self._detectors = (
             detectors
             if detectors is not None
@@ -71,6 +76,23 @@ class DetectionEngine:
         self._windows: dict[uuid.UUID, deque[MetricSample]] = {}
         self._last_alerts: dict[tuple[uuid.UUID, str], tuple[datetime, DetectionSeverity]] = {}
 
+    def _network_detectors_for_profile(self, profile: str | None) -> list[BaseNetworkDetector]:
+        if self._network_detectors_custom or not profile or profile == "balanced":
+            return self._network_detectors
+        if profile == "high_sensitivity":
+            return [
+                SynFloodDetector(min_syn=30, syn_ack_ratio=2.5),
+                PortScanDetector(port_threshold=10),
+                TrafficSpikeDetector(),
+            ]
+        if profile == "resource_saving":
+            return [
+                SynFloodDetector(min_syn=80, syn_ack_ratio=4.0),
+                PortScanDetector(port_threshold=25),
+                TrafficSpikeDetector(),
+            ]
+        return self._network_detectors
+
     def process_samples(
         self, node_id: uuid.UUID, new_samples: list[MetricSample], *, now: datetime | None = None
     ) -> list[DetectionEventContract]:
@@ -86,6 +108,11 @@ class DetectionEngine:
         for sample in sorted(new_samples, key=lambda item: item.observed_at):
             age = (received - sample.observed_at).total_seconds()
             if age > self._max_age or age < -self._future_skew:
+                logger.warning(
+                    "Dropping metric sample for node %s outside valid clock window (age=%.1fs)",
+                    node_id,
+                    age,
+                )
                 continue
             if window:
                 gap = (sample.observed_at - window[-1].observed_at).total_seconds()
@@ -148,6 +175,12 @@ class DetectionEngine:
                     state.get("last_anomaly_at", local._last_anomaly_at.isoformat())
                 ),
             ).isoformat()
+            updated["last_resource_anomaly_at"] = max(
+                local._last_anomaly_at,
+                datetime.fromisoformat(
+                    state.get("last_resource_anomaly_at", local._last_anomaly_at.isoformat())
+                ),
+            ).isoformat()
         if local._windows[node_id]:
             updated["resource_observed_at"] = local._windows[node_id][-1].observed_at.isoformat()
         return events, updated
@@ -159,6 +192,7 @@ class DetectionEngine:
         state: dict[str, Any],
         *,
         now: datetime | None = None,
+        profile: str | None = None,
     ) -> tuple[list[DetectionEventContract], dict[str, Any]]:
         """Evaluate network windows and track cooldown scoped per attacker IP."""
         if not windows:
@@ -166,10 +200,11 @@ class DetectionEngine:
 
         updated: dict[str, Any] = dict(state)
         received = now or datetime.now(UTC)
+        active_network_detectors = self._network_detectors_for_profile(profile)
         network_alerts: dict[str, dict[str, str]] = {
             key: alert
             for key, alert in state.get("network_alerts", {}).items()
-            if 0
+            if -self._future_skew
             <= (received - datetime.fromisoformat(alert["time"])).total_seconds()
             <= self._network_state_ttl
         }
@@ -179,6 +214,12 @@ class DetectionEngine:
         for window in sorted(windows, key=lambda w: (w.window_end, str(w.window_id))):
             age = (received - window.window_end).total_seconds()
             if age > self._max_age or age < -self._future_skew:
+                logger.warning(
+                    "Dropping network window %s for node %s outside valid clock window (age=%.1fs)",
+                    window.window_id,
+                    node_id,
+                    age,
+                )
                 continue
             previous_end = cursors.get(window.interface)
             if previous_end and window.window_end <= datetime.fromisoformat(previous_end):
@@ -188,13 +229,21 @@ class DetectionEngine:
             updated["network_observation_complete"] = not (
                 window.omitted_packets or window.skipped_windows
             )
-            for detector in self._network_detectors:
+            for detector in active_network_detectors:
                 candidates = detector.evaluate(node_id, window)
                 for candidate in candidates:
                     updated["last_anomaly_at"] = max(
                         candidate.detected_at,
                         datetime.fromisoformat(
                             updated.get("last_anomaly_at", candidate.detected_at.isoformat())
+                        ),
+                    ).isoformat()
+                    updated["last_network_anomaly_at"] = max(
+                        candidate.detected_at,
+                        datetime.fromisoformat(
+                            updated.get(
+                                "last_network_anomaly_at", candidate.detected_at.isoformat()
+                            )
                         ),
                     ).isoformat()
                     alert_key = f"{candidate.detector_name}:{candidate.attacker_ip}"
