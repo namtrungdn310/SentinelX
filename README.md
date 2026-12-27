@@ -12,7 +12,7 @@ Nền tảng quản trị, giám sát, phát hiện bất thường và tự đ�
 |---|---|---|
 | Core Language & Env | **Python 3.12 + `uv`** | Quản lý dependency/lockfile thống nhất (`uv.lock`) |
 | Controller | **FastAPI + asyncio** (Modular Monolith) | REST API (`/api/v1`), WebSocket (`/api/v1/ws`), detection/policy/defense/recovery pipeline, LB control plane |
-| Database | **PostgreSQL 16** (SQLAlchemy 2.x async, `asyncpg`, Alembic) | Lưu trữ duy nhất của Controller (head: `0011_lb_control_plane`, 14 bảng) |
+| Database | **PostgreSQL 16** (SQLAlchemy 2.x async, `asyncpg`, Alembic) | Lưu trữ duy nhất của Controller (head: `0012_level2_readiness`, 14 bảng) |
 | Agent Daemon | **Python Linux service** (`psutil`, `scapy`/`libpcap`, `nftables`) | Thu thập tài nguyên & đặc trưng mạng tổng hợp (không lưu raw PCAP), nhận lệnh & thực thi `nftables`/recovery |
 | Load Balancer | **Python + `aiohttp` HTTP Reverse Proxy** | Round Robin / Least In-Flight, active `/health` check, hot-sync từ Controller qua `/lb/admin/*` |
 | Dashboard | **React 19 + Vite 8 + TypeScript 6** (Nginx proxy trong Docker) | SPA quản trị realtime 10 trang (`#projects`, `#overview`, `#hosts`, `#load-balancer`, `#metrics`, `#events`, `#incidents`, `#defense`, `#policies`, `#settings`) |
@@ -82,7 +82,7 @@ sentinelx/
 | [AGENTS.md](AGENTS.md) | Quy tắc coding, ranh giới kiến trúc và quality gate cho AI/dev |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Kiến trúc tổng thể, 9 module Controller, pipeline phòng thủ, LB control plane, realtime WS |
 | [docs/API_CONTRACTS.md](docs/API_CONTRACTS.md) | Toàn bộ 57 REST endpoints Controller, 6 LB routes, 12 WebSocket events, Command Protocol v2 |
-| [docs/DATABASE_SCHEMA.md](docs/DATABASE_SCHEMA.md) | ERD & schema 14 bảng PostgreSQL thực tế (head `0011_lb_control_plane`) |
+| [docs/DATABASE_SCHEMA.md](docs/DATABASE_SCHEMA.md) | ERD & schema 14 bảng PostgreSQL thực tế (head `0012_level2_readiness`) |
 | [docs/SECURITY_SAFETY.md](docs/SECURITY_SAFETY.md) | Guardrails phòng thủ đa lớp, Linux capabilities, `nftables` ownership, trust boundary |
 | [docs/DOCKER_LAB.md](docs/DOCKER_LAB.md) | Kiến trúc mạng/container Level-1 Docker Compose & hướng dẫn kiểm thử thực tế |
 | [docs/AGENT_INSTALLATION.md](docs/AGENT_INSTALLATION.md) | Đóng gói, cài đặt & nâng cấp Agent Linux (`systemd`, `CAP_NET_RAW`, `CAP_NET_ADMIN`) |

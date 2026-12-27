@@ -138,11 +138,11 @@ async def test_telemetry_retention_uses_receive_time_and_preserves_live_cooldown
         now = datetime.now(UTC)
         old = now - timedelta(days=10)
         async with harness.sessions.begin() as session:
-            for _ in range(3):
+            for sample_index in range(3):
                 session.add(
                     TelemetryMetricSampleModel(
                         node_id=UUID(harness.node),
-                        observed_at=now,
+                        observed_at=now + timedelta(microseconds=sample_index),
                         received_at=old,
                         cpu_usage_pct=1,
                         memory_usage_pct=1,

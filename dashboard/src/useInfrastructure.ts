@@ -251,6 +251,8 @@ export function useInfrastructure() {
             return {
               ...node,
               status: nextStatus,
+              agent_capabilities: message.data.agent_capabilities && typeof message.data.agent_capabilities === "object"
+                ? message.data.agent_capabilities as Record<string, unknown> : node.agent_capabilities,
               last_seen:
                 typeof message.data.last_seen === "string"
                   ? message.data.last_seen
@@ -285,7 +287,7 @@ export function useInfrastructure() {
     enabled: true,
   });
 
-  const loadData = useCallback(async (quiet = false) => {
+  const loadData = useCallback(async (_quiet = false) => {
     const ticket = ++requestId.current;
     setIsRefreshing(true);
     setConnectionError(null);
@@ -342,7 +344,7 @@ export function useInfrastructure() {
         );
       }
     } catch (err) {
-      if (ticket === requestId.current && !quiet) {
+      if (ticket === requestId.current) {
         const detail = err instanceof Error ? ` (${err.message})` : "";
         setConnectionError(
           `Chưa thể kết nối Controller.${detail} Kiểm tra dịch vụ backend rồi thử lại.`,
@@ -362,52 +364,9 @@ export function useInfrastructure() {
 
   useEffect(() => {
     if (!isConnected) return;
-    let disposed = false;
-    void Promise.allSettled([
-      fetchDetectionEvents(),
-      fetchNodes(),
-      fetchIncidents({ limit: 100 }),
-      fetchDefenseActions({ limit: 100 }),
-    ]).then(([detRes, nodesRes, incRes, defRes]) => {
-      if (disposed) return;
-      if (incRes.status === "fulfilled") {
-        setIncidents(incRes.value);
-      }
-      if (defRes.status === "fulfilled") {
-        setDefenseActions(defRes.value);
-      }
-      setSnapshot((previous) => ({
-        ...previous,
-        nodes:
-          nodesRes.status === "fulfilled"
-            ? nodesRes.value.map((fresh) => {
-                const prevNode = previous.nodes.find((n) => n.id === fresh.id);
-                return prevNode
-                  ? {
-                      ...fresh,
-                      latestCpu: prevNode.latestCpu,
-                      latestMemory: prevNode.latestMemory,
-                      latestDisk: prevNode.latestDisk,
-                      latestRxBytes: prevNode.latestRxBytes,
-                      latestTxBytes: prevNode.latestTxBytes,
-                    }
-                  : fresh;
-              })
-            : previous.nodes,
-        events:
-          detRes.status === "fulfilled"
-            ? mergeEvents(detRes.value, previous.events)
-            : previous.events,
-        notableEvents:
-          detRes.status === "fulfilled"
-            ? mergeEvents(detRes.value, previous.notableEvents).slice(0, 50)
-            : previous.notableEvents,
-      }));
-    });
-    return () => {
-      disposed = true;
-    };
-  }, [isConnected]);
+    const timer = window.setTimeout(() => { void loadData(true); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [isConnected, loadData]);
 
   const cancelRequests = useCallback(() => {
     requestId.current++;

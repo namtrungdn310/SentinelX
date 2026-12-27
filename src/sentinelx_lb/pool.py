@@ -179,6 +179,7 @@ class BackendPool:
                 name=cfg.name or f"backend-{idx + 1}",
                 weight=cfg.weight,
                 health_path=cfg.health_path,
+                admin_enabled=cfg.admin_enabled is not False,
             )
             for idx, cfg in enumerate(configs)
         ]
@@ -210,6 +211,8 @@ class BackendPool:
                 existing.name = cfg.name or existing.name or f"backend-{idx + 1}"
                 existing.weight = cfg.weight
                 existing.health_path = cfg.health_path
+                if cfg.admin_enabled is not None:
+                    existing.admin_enabled = cfg.admin_enabled
                 next_backends.append(existing)
             else:
                 next_backends.append(
@@ -218,6 +221,7 @@ class BackendPool:
                         name=cfg.name or f"backend-{idx + 1}",
                         weight=cfg.weight,
                         health_path=cfg.health_path,
+                        admin_enabled=cfg.admin_enabled is not False,
                     )
                 )
         self.backends = next_backends
@@ -249,7 +253,7 @@ class BackendPool:
         available = self.get_available_backends()
         return {
             "total_backends": len(self.backends),
-            "healthy_backends": len(available),
+            "healthy_backends": sum(b.is_healthy for b in self.backends),
             "routable_backends": len(available),
             "admin_disabled_backends": sum(1 for b in self.backends if not b.admin_enabled),
             "total_in_flight": sum(b.in_flight for b in self.backends),

@@ -16,6 +16,7 @@ class ProjectModel(Base, TimestampMixin):
     """Database table storing project metadata."""
 
     __tablename__ = "projects"
+    lb_endpoint: Mapped[str | None] = mapped_column(String(255), unique=True)
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),

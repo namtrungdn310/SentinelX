@@ -4,7 +4,17 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, Uuid
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    Uuid,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from sentinelx_common.contracts.agents import EnrollmentStatus
@@ -19,6 +29,7 @@ class NodeModel(Base, TimestampMixin):
     """Database table storing managed Linux nodes."""
 
     __tablename__ = "nodes"
+    lb_admin_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     agent_capabilities: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     __table_args__ = (
         UniqueConstraint("project_id", "ip_address", name="uq_node_project_ip"),

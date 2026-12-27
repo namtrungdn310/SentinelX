@@ -312,7 +312,7 @@ class PolicyService:
             (
                 "Cạn kiệt RAM hệ thống",
                 "memory_exhaustion_detector",
-                PolicyActionType.CLEAR_OS_CACHE,
+                PolicyActionType.ALERT_ONLY,
                 180,
                 0,
                 50,

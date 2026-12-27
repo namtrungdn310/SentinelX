@@ -19,6 +19,24 @@ pytestmark = pytest.mark.skipif(not URL, reason="Requires isolated core PostgreS
 
 
 @pytest.mark.asyncio
+async def test_concurrent_project_claims_have_one_lb_owner() -> None:
+    async with core_harness(URL) as h:
+        endpoint = f"http://{uuid4().hex}.example.test:8080"
+
+        async def create() -> int:
+            response = await h.client.post(
+                "/api/v1/projects",
+                json={
+                    "name": uuid4().hex,
+                    "load_balancer": {"enabled": True, "lb_url": endpoint},
+                },
+            )
+            return response.status_code
+
+        assert sorted(await asyncio.gather(create(), create())) == [201, 409]
+
+
+@pytest.mark.asyncio
 async def test_two_controller_transactions_authorize_once_and_rollback_releases_cooldown() -> None:
     async with core_harness(URL) as harness:
         event = DetectionEventContract.model_validate(

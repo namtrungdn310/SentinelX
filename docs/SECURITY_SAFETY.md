@@ -14,7 +14,7 @@ Nguyên tắc cốt lõi: **Controller ra quyết định → Agent xác thực 
    - Từ chối lệnh hết hạn (`expires_at <= now`), lệch tương lai > 300s, hoặc vòng đời lệnh > 3600s.
    - Kiểm tra lại độc lập trên máy đích: loopback, IP local interface (`psutil.net_if_addrs()`), địa chỉ Controller (kể cả DNS resolve), `protected_cidrs` cục bộ.
    - Riêng lệnh `UNBLOCK_IP_NFTABLES` luôn được phép chạy để khôi phục kết nối kể cả khi IP được thêm vào `protected_cidrs` sau đó.
-   - Bảo vệ các system service thiết yếu khỏi `RESTART_SERVICE` / `ADAPTIVE` (`is_protected_system_service`).
+   - Hiện chỉ nhận `BLOCK_IP_NFTABLES`, `UNBLOCK_IP_NFTABLES`, `ALERT_ONLY`. Các action resource đặc quyền bị từ chối trước thực thi.
 3. **Tầng Executor (`NftablesDefenseExecutor`)**:
    - Chỉ thao tác trong bảng riêng `table inet sentinelx` (hook `input` hoặc `forward` cấu hình được).
    - Mỗi phần tử chặn gắn timeout hữu hạn và comment chứa UUID của `defense_action` sở hữu → lệnh gỡ chặn chỉ xóa đúng rule do SentinelX tạo, không đụng rule hệ thống khác.
@@ -45,6 +45,13 @@ Nguyên tắc cốt lõi: **Controller ra quyết định → Agent xác thực 
 ---
 
 ## 4. Trust Boundaries hiện tại (Trước Phase 2 / M9)
+
+Service Agent không chạy root, chỉ có capability mạng được bật rõ ràng và
+`ProtectKernelTunables=yes`. Vì thế không quảng bá restart systemd hoặc ghi
+`/proc/sys/vm/drop_caches`. CPU/RAM/disk mặc định chỉ cảnh báo. Migration `0012`
+tắt các policy legacy `RESTART_SERVICE`, `CLEAR_OS_CACHE`, `ADAPTIVE`; operator đổi
+chúng sang `ALERT_ONLY` và bật lại nếu cần. Lịch sử quyết định/lệnh được giữ nguyên.
+Không suy luận rằng xóa page cache sẽ giải phóng allocation RAM của ứng dụng.
 
 | Luồng | Cơ chế hiện tại | Lưu ý vận hành |
 |---|---|---|

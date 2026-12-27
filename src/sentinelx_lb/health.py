@@ -25,6 +25,8 @@ class ActiveHealthChecker:
         self._session = session
         self._owns_session = session is None
         self._task: asyncio.Task[None] | None = None
+        self._immediate_task: asyncio.Task[None] | None = None
+        self._probe_lock = asyncio.Lock()
         self._stopped = False
 
     async def probe_backend(self, backend: Backend) -> None:
@@ -107,11 +109,11 @@ class ActiveHealthChecker:
 
     async def probe_all(self) -> None:
         """Probe all backends in the pool concurrently."""
-        if not self.pool.backends:
+        if not self.pool.backends or self._probe_lock.locked():
             return
-
-        tasks = [self.probe_backend(backend) for backend in self.pool.backends]
-        await asyncio.gather(*tasks, return_exceptions=True)
+        async with self._probe_lock:
+            tasks = [self.probe_backend(backend) for backend in self.pool.backends]
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _loop(self) -> None:
         """Periodic background probing loop."""
@@ -149,6 +151,13 @@ class ActiveHealthChecker:
     async def stop(self) -> None:
         """Stop the background loop and close any owned HTTP sessions."""
         self._stopped = True
+        if self._immediate_task and not self._immediate_task.done():
+            self._immediate_task.cancel()
+            try:
+                await self._immediate_task
+            except asyncio.CancelledError:
+                pass
+        self._immediate_task = None
         if self._task and not self._task.done():
             self._task.cancel()
             try:
@@ -180,4 +189,5 @@ class ActiveHealthChecker:
             return
         if self._session is None or self._session.closed:
             return
-        asyncio.create_task(self.probe_all())
+        if self._immediate_task is None or self._immediate_task.done():
+            self._immediate_task = asyncio.create_task(self.probe_all())

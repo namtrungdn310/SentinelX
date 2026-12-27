@@ -11,6 +11,47 @@ from sentinelx_lb.config import BackendConfig, HealthCheckConfig, LBAlgorithm, L
 from sentinelx_lb.server import create_app
 
 
+@pytest.mark.asyncio
+async def test_invalid_config_is_atomic_and_wrong_owner_cannot_modify_pool() -> None:
+    async with TestClient(
+        TestServer(
+            create_app(
+                LBSettings(
+                    health_check=HealthCheckConfig(enabled=False),
+                )
+            )
+        )
+    ) as client:
+        initial = await (await client.get("/lb/status")).json()
+        invalid = await client.put(
+            "/lb/admin/config",
+            json={
+                "algorithm": "least_in_flight",
+                "backends": [{"url": "not-a-url"}],
+            },
+        )
+        assert invalid.status == 422
+        after = await (await client.get("/lb/status")).json()
+        assert after["algorithm"] == initial["algorithm"]
+        assert after["pool"] == initial["pool"]
+        claimed = await client.put("/lb/admin/config", json={"owner_project_id": "project-a"})
+        assert claimed.status == 200
+        conflict = await client.put(
+            "/lb/admin/config",
+            json={
+                "owner_project_id": "project-b",
+                "algorithm": "least_in_flight",
+                "backends": [],
+            },
+        )
+        assert conflict.status == 409
+        direct = await client.patch("/lb/admin/algorithm", json={"algorithm": "least_in_flight"})
+        assert direct.status == 409
+        final = await (await client.get("/lb/status")).json()
+        assert final["owner_project_id"] == "project-a"
+        assert final["algorithm"] == initial["algorithm"]
+
+
 class MockBackend:
     def __init__(self, name: str) -> None:
         self.name = name
@@ -130,11 +171,7 @@ async def test_lb_admin_drain_guard_and_health_check_isolation(
         # Healthy probe on node-2 must NOT override admin_enabled=False
         await asyncio.sleep(0.35)
         status_after = await (await client.get("/lb/status")).json()
-        b2_state = next(
-            item
-            for item in status_after["pool"]["backends"]
-            if item["url"] == url2
-        )
+        b2_state = next(item for item in status_after["pool"]["backends"] if item["url"] == url2)
         assert b2_state["is_healthy"] is True
         assert b2_state["admin_enabled"] is False
         assert status_after["pool"]["routable_backends"] == 1

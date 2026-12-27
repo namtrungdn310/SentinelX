@@ -75,4 +75,8 @@ docker exec sentinelx_attacker python attack_scenarios.py cpu-stress --target ht
 docker exec sentinelx_attacker python attack_scenarios.py memory-stress --target http://172.28.2.31:8080 --mb 256
 ```
 
-> Lưu ý trong Docker Level 1: `nftables` chặn IP hoạt động thật trong namespace của container. Riêng các hành động `RESTART_SERVICE` / `CLEAR_OS_CACHE` yêu cầu `systemd` hoặc quyền ghi `/proc/sys/vm/drop_caches` nên trên container non-root sẽ trả `FAILED` (đúng hành vi fail-closed; hoạt động đầy đủ trên VM/Linux thật ở Level 2 hoặc khi đặt `SENTINELX_LAB_EXECUTOR=simulated`).
+> `nftables` chặn IP thật trong namespace của container khi bật đúng capability.
+> Từ readiness `0012`, `RESTART_SERVICE`, `CLEAR_OS_CACHE`, `ADAPTIVE` không được
+> quảng bá/dispatch; Controller từ chối lệnh mới. Linux VM chạy unit Agent non-root
+> cũng không tự có quyền systemctl/drop_caches. CPU/RAM/disk dùng alert-only, không
+> coi simulated hoặc ONLINE là bằng chứng đã khôi phục tài nguyên thật.

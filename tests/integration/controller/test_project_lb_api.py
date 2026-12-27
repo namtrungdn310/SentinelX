@@ -14,6 +14,8 @@ from sentinelx_controller.app import create_app as create_controller_app
 from sentinelx_controller.config import ControllerSettings, DatabaseSettings
 from sentinelx_controller.infrastructure.database.base import Base
 from sentinelx_controller.infrastructure.database.session import get_db_session
+from sentinelx_controller.infrastructure.realtime import get_realtime_hub
+from sentinelx_controller.maintenance import reconcile_load_balancers
 from sentinelx_lb.config import HealthCheckConfig, LBAlgorithm, LBSettings
 from sentinelx_lb.server import create_app as create_lb_app
 
@@ -65,6 +67,7 @@ async def controller_app() -> AsyncGenerator[FastAPI, None]:
         lb_admin_token="ctrl-sync-secret",
     )
     app = create_controller_app(settings=settings)
+    app.state.qa_sessions = session_factory
 
     async def override_get_db_session() -> AsyncGenerator[AsyncSession, None]:
         async with session_factory() as session:
@@ -234,7 +237,7 @@ async def test_controller_uses_system_default_lb_url_when_project_url_is_null(
         assert p_res.status_code == 201
         project_id = p_res.json()["project_id"]
 
-        status_res = await client.get(f"/api/v1/projects/{project_id}/load-balancer")
+        status_res = await client.post(f"/api/v1/projects/{project_id}/load-balancer/sync")
         assert status_res.status_code == 200
         body = status_res.json()
         assert body["enabled"] is True
@@ -260,3 +263,86 @@ async def test_controller_uses_system_default_lb_url_when_project_url_is_null(
                 lb_body = await lb_resp.json()
                 assert lb_body["pool"]["total_backends"] == 0
                 assert lb_body["health_check"]["enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_exclusive_owner_and_background_reconciliation_preserve_drain(
+    controller_app: FastAPI,
+    live_lb_server: str,
+    dummy_backend: tuple[str, int],
+) -> None:
+    transport = ASGITransport(app=controller_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        config = {"enabled": True, "lb_url": live_lb_server}
+        first = await client.post(
+            "/api/v1/projects", json={"name": "Owner", "load_balancer": config}
+        )
+        assert first.status_code == 201
+        project = first.json()["project_id"]
+        duplicate = await client.post(
+            "/api/v1/projects", json={"name": "Other", "load_balancer": config}
+        )
+        assert duplicate.status_code == 409
+        # GET must not claim the live LB, even though the desired config is enabled.
+        pending = (await client.get(f"/api/v1/projects/{project}/load-balancer")).json()
+        assert pending["sync_status"] == "pending"
+        async with aiohttp.ClientSession() as raw:
+            response = await raw.get(live_lb_server + "/lb/status")
+            assert (await response.json())["owner_project_id"] is None
+        host, port = dummy_backend
+        added = await client.post(
+            "/api/v1/nodes",
+            json={
+                "project_id": project,
+                "hostname": "backend",
+                "ip_address": host,
+                "lb_role": "lb_backend",
+                "lb_backend_port": port,
+            },
+        )
+        assert added.status_code == 201, added.text
+        node = added.json()["node_id"]
+        drained = await client.post(
+            f"/api/v1/projects/{project}/load-balancer/backends/{node}/state",
+            json={"enabled": False, "force": True},
+        )
+        assert drained.status_code == 200, drained.text
+        assert drained.json()["backends"][0]["admin_enabled"] is False
+        assert drained.json()["routable_backends"] == 0
+        # Simulate lost pool/checker state, then reconcile without any Dashboard requests.
+        async with aiohttp.ClientSession() as raw:
+            response = await raw.put(
+                live_lb_server + "/lb/admin/config",
+                json={
+                    "owner_project_id": project,
+                    "backends": [],
+                    "health_check": {"enabled": False, "path": "/wrong"},
+                },
+                headers={"Authorization": "Bearer ctrl-sync-secret"},
+            )
+            assert response.status == 200
+        assert (
+            await reconcile_load_balancers(
+                controller_app.state.settings,
+                controller_app.state.qa_sessions,
+                get_realtime_hub(),
+            )
+            == 1
+        )
+        async with aiohttp.ClientSession() as raw:
+            response = await raw.get(live_lb_server + "/lb/status")
+            restored = await response.json()
+        assert restored["health_check"]["enabled"] is True
+        assert restored["health_check"]["path"] == "/health"
+        assert restored["pool"]["backends"][0]["admin_enabled"] is False
+        assert restored["pool"]["routable_backends"] == 0
+        assert restored["pool"]["healthy_backends"] == 1
+        # Release requires successful cleanup; another project can then claim it.
+        disabled = await client.put(
+            f"/api/v1/projects/{project}/load-balancer", json={"enabled": False}
+        )
+        assert disabled.status_code == 200
+        claimed = await client.post(
+            "/api/v1/projects", json={"name": "New owner", "load_balancer": config}
+        )
+        assert claimed.status_code == 201, claimed.text

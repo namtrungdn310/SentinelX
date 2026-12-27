@@ -28,7 +28,7 @@ Luôn đọc `AGENTS.md` trước. Sau đó chỉ đọc đúng file liên quan:
 
 - **Core**: Python 3.12 + `uv` (`uv.lock`, `uv sync`, `uv run`)
 - **Controller**: Modular Monolith (FastAPI + asyncio)
-- **Database**: PostgreSQL 16 (SQLAlchemy 2.x async, `asyncpg`, Alembic — head `0011_lb_control_plane`)
+- **Database**: PostgreSQL 16 (SQLAlchemy 2.x async, `asyncpg`, Alembic — head `0012_level2_readiness`)
 - **Agent**: Python Linux daemon (`psutil`, `scapy`/`libpcap` → aggregated `NetworkFeature`, không lưu raw PCAP)
 - **Defense**: Controller ra quyết định → Agent xác thực an toàn cục bộ → thực thi `nftables` / recovery
 - **Load Balancer**: Python + `aiohttp` HTTP reverse proxy (Round Robin + Least In-Flight, active `/health`, hot-sync `/lb/admin/*`)

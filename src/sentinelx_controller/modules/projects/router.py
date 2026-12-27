@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinelx_common.contracts.projects import ProjectCreateRequest, ProjectResponse
@@ -14,11 +14,12 @@ router = APIRouter(prefix="/projects", tags=["projects"])
 
 
 def get_project_service(
+    request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
 ) -> ProjectService:
     """Dependency that provides ProjectService with active database session."""
     repository = ProjectRepository(session)
-    return ProjectService(repository)
+    return ProjectService(repository, request.app.state.settings.default_lb_url)
 
 
 @router.post(

@@ -174,7 +174,7 @@ async def test_lb_host_protected_and_manual_unblock_resets_cooldown() -> None:
         assert seed_res.status_code == 200
         policies = seed_res.json()["items"]
         mem_pol = next(p for p in policies if p["event_type"] == "memory_exhaustion_detector")
-        assert mem_pol["action_type"] == "CLEAR_OS_CACHE"
+        assert mem_pol["action_type"] == "ALERT_ONLY"
 
         # Configure active LB endpoint at 100.64.0.10:8088
         patch_proj = await h.client.patch(

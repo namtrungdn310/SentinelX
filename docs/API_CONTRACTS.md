@@ -14,6 +14,28 @@ Tài liệu đồng bộ trực tiếp với OpenAPI của `sentinelx_controller
 - **Controller → LB Authentication**: Header `Authorization: Bearer <SENTINELX_LB_ADMIN_TOKEN>` (hoặc `X-SentinelX-LB-Token`).
 - **Operator REST (Dashboard)**: Chưa áp dụng server-side JWT/RBAC (phạm vi Phase 2 / M9); triển khai trong mạng quản trị tin cậy.
 
+### Bổ sung hợp đồng readiness (`0012`)
+
+- `ProjectResponse.lb_endpoint`: endpoint độc quyền đã chuẩn hóa; giữ claim khi đang
+  tắt nhưng chưa dọn runtime thành công. Trùng endpoint trả 409. Đổi endpoint cần tắt,
+  sync thành công rồi mới bật endpoint mới.
+- GET trạng thái LB không ghi runtime. `sync_status=pending` chỉ drift giữa desired
+  và runtime; supervisor hoặc POST `/load-balancer/sync` thực hiện đối soát.
+- PUT `/lb/admin/config` kiểm tra toàn bộ payload trước khi thay đổi; nhận
+  `owner_project_id`, backend `admin_enabled`, `release_owner`. Owner khác trả 409.
+  Release cần đúng owner và pool rỗng. `healthy_backends` tính probe health độc lập
+  với `routable_backends` (healthy và admin enabled).
+- Heartbeat nhận `runtime_status`: `resource`, `network`, `executor` thuộc
+  `disabled|starting|ready|degraded`, `network_error` tối đa 160 ký tự,
+  `resource_observed_at`. Đọc trong `NodeResponse.agent_capabilities.runtime_status`;
+  push `node_status` cũng mang capabilities. Agent cũ không có trường này vẫn hợp lệ,
+  UI hiển thị chưa có báo cáo.
+- Metric retry cùng node/timestamp không ghi trùng. `processed_count` tính dòng
+  mới. REST history giữ đủ sáu trường `top_process_*`; lần ghi thành công đầu tiên
+  là dữ liệu chuẩn cho timestamp đó, không ghi đè bằng retry.
+- Action hiện thực thi: block/unblock nftables và alert-only. Enum legacy resource
+  giữ để đọc lịch sử; gửi mới các action chưa hỗ trợ trả 422.
+
 ---
 
 ## 2. Controller REST Endpoints (`/api/v1`)

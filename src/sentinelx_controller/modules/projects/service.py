@@ -3,6 +3,7 @@
 import uuid
 
 from fastapi import HTTPException, status
+from sqlalchemy.exc import IntegrityError
 
 from sentinelx_common.contracts.projects import (
     LBAlgorithmType,
@@ -11,6 +12,7 @@ from sentinelx_common.contracts.projects import (
     ProjectResponse,
     ProjectUpdateRequest,
 )
+from sentinelx_common.utils.urls import canonical_endpoint
 from sentinelx_controller.modules.projects.models import ProjectModel
 from sentinelx_controller.modules.projects.repository import ProjectRepository
 
@@ -18,8 +20,38 @@ from sentinelx_controller.modules.projects.repository import ProjectRepository
 class ProjectService:
     """Business logic for Project management."""
 
-    def __init__(self, repository: ProjectRepository) -> None:
+    def __init__(self, repository: ProjectRepository, default_lb_url: str | None = None) -> None:
         self._repo = repository
+        self._default_lb_url = canonical_endpoint(default_lb_url) if default_lb_url else None
+
+    async def commit_changes(self) -> None:
+        """Explicit operator boundary: desired state must commit before remote side effects."""
+        await self._repo.commit()
+
+    async def lock_lb(self, project_id: str) -> ProjectResponse:
+        model = await self._repo.lock(self._parse_uuid(project_id))
+        if model is None:
+            raise HTTPException(404, "Project not found")
+        return self._to_response(model)
+
+    async def release_endpoint(self, project_id: str) -> None:
+        model = await self._repo.lock(self._parse_uuid(project_id))
+        if model is not None and not self._to_response(model).load_balancer.enabled:
+            model.lb_endpoint = None
+            await self._repo.save(model)
+
+    async def _endpoint(
+        self, config: ProjectLBConfigContract, project_id: uuid.UUID | None = None
+    ) -> str | None:
+        if not config.enabled:
+            return None
+        endpoint = config.lb_url or self._default_lb_url
+        if endpoint is None:
+            return None  # Incomplete desired config is visible as a sync error, never pushed.
+        owner = await self._repo.endpoint_owner(endpoint)
+        if owner is not None and owner.id != project_id:
+            raise HTTPException(409, "LB endpoint already belongs to another project")
+        return endpoint
 
     async def create_project(self, request: ProjectCreateRequest) -> ProjectResponse:
         """Create a new project and check for duplicate name."""
@@ -38,15 +70,18 @@ class ProjectService:
 
         lb_cfg = request.load_balancer or ProjectLBConfigContract()
         description = (
-            request.description.strip() or None
-            if request.description is not None
-            else None
+            request.description.strip() or None if request.description is not None else None
         )
-        model = await self._repo.create(
-            name=name,
-            description=description,
-            lb_config=lb_cfg.model_dump(mode="json"),
-        )
+        endpoint = await self._endpoint(lb_cfg)
+        try:
+            model = await self._repo.create(
+                name=name,
+                description=description,
+                lb_config=lb_cfg.model_dump(mode="json"),
+                lb_endpoint=endpoint,
+            )
+        except IntegrityError as error:
+            raise HTTPException(409, "Project name or LB endpoint is already in use") from error
         return self._to_response(model)
 
     async def update_project(
@@ -56,7 +91,7 @@ class ProjectService:
     ) -> ProjectResponse:
         """Update project name, description, or Load Balancer configuration."""
         p_uuid = self._parse_uuid(project_id_str)
-        model = await self._repo.get_by_id(p_uuid)
+        model = await self._repo.lock(p_uuid)
         if model is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -80,6 +115,13 @@ class ProjectService:
         if "description" in request.model_fields_set:
             model.description = (request.description or "").strip() or None
         if request.load_balancer is not None:
+            endpoint = await self._endpoint(request.load_balancer, model.id)
+            if model.lb_endpoint and endpoint and endpoint != model.lb_endpoint:
+                raise HTTPException(
+                    409, "Disable and synchronize the current LB before changing its endpoint"
+                )
+            if endpoint:
+                model.lb_endpoint = endpoint
             existing_raw = getattr(model, "lb_config", None) or {}
             preserved_meta = (
                 {k: v for k, v in existing_raw.items() if str(k).startswith("_")}
@@ -91,7 +133,10 @@ class ProjectService:
                 **preserved_meta,
             }
 
-        saved = await self._repo.save(model)
+        try:
+            saved = await self._repo.save(model)
+        except IntegrityError as error:
+            raise HTTPException(409, "Project name or LB endpoint is already in use") from error
         return self._to_response(saved)
 
     async def get_telemetry_settings(self, project_id_str: str) -> dict[str, str] | None:
@@ -118,7 +163,7 @@ class ProjectService:
     ) -> None:
         """Persist project-level telemetry preset metadata alongside LB config."""
         p_uuid = self._parse_uuid(project_id_str)
-        model = await self._repo.get_by_id(p_uuid)
+        model = await self._repo.lock(p_uuid)
         if model is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -146,7 +191,7 @@ class ProjectService:
         algorithm: LBAlgorithmType,
     ) -> ProjectResponse:
         """Update only the LB routing algorithm on a project."""
-        current = await self.get_project(project_id_str)
+        current = await self.lock_lb(project_id_str)
         if not current.load_balancer.enabled:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -196,6 +241,7 @@ class ProjectService:
             else ProjectLBConfigContract()
         )
         return ProjectResponse(
+            lb_endpoint=getattr(model, "lb_endpoint", None),
             project_id=str(model.id),
             name=model.name,
             description=model.description,

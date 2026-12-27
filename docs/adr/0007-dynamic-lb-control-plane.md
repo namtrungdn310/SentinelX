@@ -3,6 +3,14 @@
 ## Status
 Accepted
 
+Addendum 25/12/2026 (`0012`): one LB instance has one project owner, enforced by
+canonical unique endpoint in PostgreSQL plus runtime owner checks. Drain is desired
+database state, restored by periodic Controller reconciliation after restart. GET
+status is read-only. Configuration is committed before remote synchronization;
+failed synchronization is retried. Disabling retains the endpoint claim until the
+runtime pool is cleared. This does not introduce virtual hosts or shared per-project
+routing on a single LB instance.
+
 ## Context
 SentinelX CORE (F12–F13) provides an `aiohttp` Layer-7 Reverse Proxy Load Balancer (`sentinelx_lb`) with `round_robin` and `least_in_flight` routing and active HTTP `/health` ejection/re-add. However, backend pools and routing algorithms were static startup-only configuration (`SENTINELX_LB_BACKENDS`, `SENTINELX_LB_ALGORITHM`), with no per-project toggle, no UI observability, and no hot synchronization from Controller.
 

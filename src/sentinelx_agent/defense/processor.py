@@ -12,7 +12,6 @@ from sentinelx_agent.config import AgentSettings
 from sentinelx_agent.defense.executors.base import BaseDefenseExecutor
 from sentinelx_agent.defense.executors.nftables import NftablesDefenseExecutor
 from sentinelx_agent.defense.executors.noop import NoopDefenseExecutor
-from sentinelx_agent.defense.executors.recovery import ServiceRecoveryExecutor
 from sentinelx_agent.defense.executors.simulated import SimulatedDefenseExecutor
 from sentinelx_agent.defense.journal import CommandJournal
 from sentinelx_agent.defense.validator import LocalSafetyValidator
@@ -51,7 +50,9 @@ class CommandProcessor:
             self.executor = NoopDefenseExecutor()
         else:
             self.executor = SimulatedDefenseExecutor()
-        self.recovery_executor = ServiceRecoveryExecutor()
+        self.runtime_state = (
+            "starting" if isinstance(self.executor, NftablesDefenseExecutor) else "disabled"
+        )
         self.journal = CommandJournal(
             settings.command_journal_path or settings.identity_path.with_name("commands.sqlite3"),
         )
@@ -142,22 +143,9 @@ class CommandProcessor:
                         state = DefenseActionStatus.SKIPPED
                         metadata["alert_only"] = True
                     else:
-                        active_executor: BaseDefenseExecutor
-                        if stored.action_type in (
-                            "RESTART_SERVICE",
-                            "CLEAR_OS_CACHE",
-                            "ADAPTIVE",
-                        ):
-                            active_executor = (
-                                self.executor
-                                if isinstance(
-                                    self.executor, (SimulatedDefenseExecutor, NoopDefenseExecutor)
-                                )
-                                else self.recovery_executor
-                            )
-                        else:
-                            active_executor = self.executor
-                        outcome = await active_executor.execute(stored)
+                        outcome = await self.executor.execute(stored)
+                        if isinstance(self.executor, NftablesDefenseExecutor):
+                            self.runtime_state = "ready" if outcome.success else "degraded"
                         metadata.update(outcome.metadata)
                         reason = outcome.error_message
                         if outcome.success:
@@ -204,6 +192,9 @@ class CommandProcessor:
             return await self._send_ack(result, client)
 
     async def run(self, client: ControllerClient, stop: asyncio.Event) -> None:
+        if isinstance(self.executor, NftablesDefenseExecutor):
+            ready, _ = await self.executor.ensure_initialized()
+            self.runtime_state = "ready" if ready else "degraded"
         await self.reconcile_kernel()
         while not stop.is_set():
             try:

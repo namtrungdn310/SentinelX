@@ -111,6 +111,10 @@ export function NodeDetailModal({
       setLoading(false);
     }
   };
+  const runtime = node.agent_capabilities?.runtime_status as Record<string, unknown> | undefined;
+  const readinessLabel = (value: unknown) => ({
+    ready: "Sẵn sàng", starting: "Đang khởi động", disabled: "Đã tắt", degraded: "Cần kiểm tra",
+  })[String(value)] ?? "Chưa có báo cáo";
   return (
     <Modal onClose={close} labelledBy={`${id}-title`}>
       <div className="modal-header">
@@ -130,6 +134,16 @@ export function NodeDetailModal({
         </button>
       </div>
       <div className="modal-body">
+        <section className="feedback-banner" aria-label="Khả năng vận hành Agent">
+          <div>
+            <strong>Khả năng vận hành Agent</strong>
+            <p>Tài nguyên: {readinessLabel(runtime?.resource)} · Capture: {readinessLabel(runtime?.network)} · Firewall: {readinessLabel(runtime?.executor)}</p>
+            {runtime?.network === "degraded" && (
+              <p>Capture gặp lỗi ({String(runtime.network_error ?? "không xác định")}). Kiểm tra interface, libpcap và quyền service.</p>
+            )}
+            <p>Heartbeat xác nhận kết nối. Firewall cần chế độ nftables và báo sẵn sàng.</p>
+          </div>
+        </section>
         <div className="host-detail-summary">
           <span className={`status-badge ${nodeHealth(node)}`}>
             <i />

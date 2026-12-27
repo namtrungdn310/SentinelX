@@ -75,8 +75,18 @@ npm run build
 ### Chạy QA E2E cô lập (PostgreSQL + Linux `libpcap` + `nftables`)
 
 ```bash
-docker compose -f deploy/core/compose.acceptance.yaml -p sentinelx-core-qa up --build --abort-on-container-exit
+docker compose -f deploy/core/compose.acceptance.yaml -p sentinelx-core-qa build
+docker compose -f deploy/core/compose.acceptance.yaml -p sentinelx-core-qa up -d --wait postgres controller peer observer
+docker compose -f deploy/core/compose.acceptance.yaml -p sentinelx-core-qa run --rm --use-aliases agent-check
+docker compose -f deploy/core/compose.acceptance.yaml -p sentinelx-core-qa run --rm capture-check
+docker compose -f deploy/core/compose.acceptance.yaml -p sentinelx-core-qa exec -T controller uv run --frozen alembic check
+docker compose -f deploy/core/compose.acceptance.yaml -p sentinelx-core-qa down --volumes
 ```
+
+Chạy hai test service riêng để service kết thúc trước không dừng mất service đang
+kiểm thử còn lại. Lệnh xóa volume ở đây chỉ dành cho project QA cô lập dùng một lần.
+Demo hai laptop dùng [LEVEL2_RUNBOOK.md](LEVEL2_RUNBOOK.md) và
+`uv run python scripts/level2_preflight.py --help`.
 
 ---
 

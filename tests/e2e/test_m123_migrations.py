@@ -24,6 +24,7 @@ pytestmark = pytest.mark.skipif(not URL, reason="Requires isolated PostgreSQL mi
         "0004_m3_detection_events",
         "0009_m8_recovery_actions",
         "0010_core_reliability",
+        "0011_lb_control_plane",
     ],
 )
 async def test_upgrade_from_empty_or_existing_head_preserves_data(previous: str | None) -> None:
@@ -71,6 +72,40 @@ async def test_upgrade_from_empty_or_existing_head_preserves_data(previous: str 
                     ),
                     {"id": node},
                 )
+                if previous == "0011_lb_control_plane":
+                    # Same transaction timestamp as the first row: legacy duplicate retry.
+                    await connection.execute(
+                        text(
+                            "INSERT INTO telemetry_metric_samples "
+                            "(node_id,observed_at,cpu_usage_pct,memory_usage_pct) "
+                            "VALUES (:id,now(),66,50)"
+                        ),
+                        {"id": node},
+                    )
+                    await connection.execute(
+                        text(
+                            "INSERT INTO defense_actions "
+                            "(id,node_id,action_type,command_payload,expires_at) "
+                            "VALUES (:id,:node,'ALERT_ONLY','{}',NULL)"
+                        ),
+                        {"id": uuid4(), "node": node},
+                    )
+                    await connection.execute(
+                        text(
+                            "INSERT INTO defense_policies "
+                            "(id,project_id,name,event_type,action_type) "
+                            "VALUES (:id,:project,'Legacy cache',"
+                            "'memory_exhaustion_detector','CLEAR_OS_CACHE')"
+                        ),
+                        {"id": uuid4(), "project": project},
+                    )
+                    await connection.execute(
+                        text("UPDATE projects SET lb_config = CAST(:config AS JSON) WHERE id=:id"),
+                        {
+                            "id": project,
+                            "config": '{"enabled":true,"lb_url":"HTTP://LB.EXAMPLE.TEST:80/"}',
+                        },
+                    )
                 if previous == "0004_m2_network_windows":
                     await connection.execute(
                         text(
@@ -95,7 +130,7 @@ async def test_upgrade_from_empty_or_existing_head_preserves_data(previous: str 
         async with target.connect() as connection:
             assert (
                 await connection.execute(text("SELECT version_num FROM alembic_version"))
-            ).scalars().all() == ["0011_lb_control_plane"]
+            ).scalars().all() == ["0012_level2_readiness"]
             for table in ("telemetry_network_windows", "detection_events", "detection_node_state"):
                 assert (
                     await connection.execute(text("SELECT to_regclass(:table)"), {"table": table})
@@ -104,6 +139,23 @@ async def test_upgrade_from_empty_or_existing_head_preserves_data(previous: str 
                 assert (
                     await connection.execute(text("SELECT count(*) FROM telemetry_metric_samples"))
                 ).scalar_one() == 1
+                if previous == "0011_lb_control_plane":
+                    assert (
+                        await connection.execute(
+                            text("SELECT cpu_usage_pct FROM telemetry_metric_samples")
+                        )
+                    ).scalar_one() == 66
+                    assert (
+                        await connection.execute(
+                            text("SELECT expires_at=created_at FROM defense_actions")
+                        )
+                    ).scalar_one() is True
+                    assert (
+                        await connection.execute(text("SELECT enabled FROM defense_policies"))
+                    ).scalar_one() is False
+                    assert (
+                        await connection.execute(text("SELECT lb_endpoint FROM projects"))
+                    ).scalar_one() == "http://lb.example.test"
                 table = (
                     "telemetry_network_windows"
                     if previous.endswith("network_windows")
@@ -112,6 +164,15 @@ async def test_upgrade_from_empty_or_existing_head_preserves_data(previous: str 
                 assert (
                     await connection.execute(text(f"SELECT count(*) FROM {table}"))
                 ).scalar_one() == 1
+        if previous == "0011_lb_control_plane":
+            await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, "-m", "alembic", "check"],
+                env=environment,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
         await migrate("downgrade", "0009_m8_recovery_actions")
         await migrate("upgrade", "head")
     finally:

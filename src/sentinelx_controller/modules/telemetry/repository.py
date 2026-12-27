@@ -5,6 +5,8 @@ from collections.abc import Sequence
 from datetime import datetime
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinelx_common.contracts.telemetry import MetricSample
@@ -24,8 +26,8 @@ class TelemetryRepository:
         samples: list[MetricSample],
     ) -> int:
         """Persist a batch of metric samples for a node."""
-        models = [
-            TelemetryMetricSampleModel(
+        values = [
+            dict(
                 node_id=node_id,
                 observed_at=sample.observed_at,
                 received_at=received_at,
@@ -34,12 +36,29 @@ class TelemetryRepository:
                 disk_usage_pct=sample.disk_percent,
                 network_rx_bytes=sample.network_rx_bytes,
                 network_tx_bytes=sample.network_tx_bytes,
+                **sample.model_dump(
+                    include={
+                        "top_process_name",
+                        "top_process_pid",
+                        "top_process_cpu_percent",
+                        "top_process_memory_percent",
+                        "top_process_count",
+                        "top_process_cgroup",
+                    }
+                ),
             )
             for sample in samples
         ]
-        self._session.add_all(models)
-        await self._session.flush()
-        return len(models)
+        insert = sqlite_insert if self._session.get_bind().dialect.name == "sqlite" else pg_insert
+        statement = (
+            insert(TelemetryMetricSampleModel)
+            .values(values)
+            .on_conflict_do_nothing(
+                index_elements=["node_id", "observed_at"],
+            )
+            .returning(TelemetryMetricSampleModel.id)
+        )
+        return len((await self._session.execute(statement)).scalars().all())
 
     async def query_by_node(
         self,

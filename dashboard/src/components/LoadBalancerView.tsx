@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -119,6 +119,12 @@ export function LoadBalancerView({
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [pollFailure, setPollFailure] = useState<string | null>(null);
+  const [lastSync, setLastSync] = useState<{ projectId: string; at: number } | null>(null);
+  const inFlight = useRef<{ projectId: string; promise: Promise<void> } | null>(null);
+  const activeProject = useRef(project.id);
+  useEffect(() => { activeProject.current = project.id; }, [project.id]);
+
   // Eligible already-registered & online project servers not yet in LB pool
   const eligibleActiveNodes = useMemo(
     () =>
@@ -139,74 +145,50 @@ export function LoadBalancerView({
   const lbEnabled = Boolean(project.load_balancer?.enabled);
 
   const loadLiveStatus = useCallback(
-    async (silent = false) => {
+    async () => {
       if (!lbEnabled) return;
-      try {
-        const res = await fetchProjectLBStatus(project.id);
-        setLiveStatus(res);
-        setError(null);
-      } catch (err) {
-        if (!silent) {
-          setError(
-            err instanceof Error
-              ? err.message
-              : "Không thể kết nối Controller để lấy trạng thái LB.",
-          );
+      if (inFlight.current?.projectId === project.id) return inFlight.current.promise;
+      const projectId = project.id;
+      const promise = (async () => {
+        try {
+          const res = await fetchProjectLBStatus(projectId);
+          if (activeProject.current !== projectId) return;
+          setLiveStatus(res);
+          setLastSync({ projectId, at: Date.now() });
+          setPollFailure(null);
+        } catch (err) {
+          if (activeProject.current !== projectId) return;
+          setPollFailure(err instanceof Error ? err.message : "Không thể lấy trạng thái LB.");
+        } finally {
+          if (inFlight.current?.projectId === projectId) inFlight.current = null;
         }
-      }
-    },
-    [lbEnabled, project.id],
+      })();
+      inFlight.current = { projectId, promise };
+      return promise;
+    }, [lbEnabled, project.id],
   );
 
-  // Auto-reload live status & auto-reconcile LB pool every 2.5s when enabled
+  // A new poll starts only after the previous bounded request has completed.
   useEffect(() => {
-    if (!lbEnabled) {
-      return;
-    }
-    let cancelled = false;
-    const poll = async (silent: boolean) => {
-      try {
-        const res = await fetchProjectLBStatus(project.id);
-        if (!cancelled) {
-          setLiveStatus(res);
-          setError(null);
-        }
-      } catch (err) {
-        if (!cancelled && !silent) {
-          setError(
-            err instanceof Error
-              ? err.message
-              : "Không thể kết nối Controller để lấy trạng thái LB.",
-          );
-        }
-      }
+    if (!lbEnabled) return;
+    let disposed = false;
+    let timer: number | undefined;
+    const poll = async () => {
+      await loadLiveStatus();
+      if (!disposed) timer = window.setTimeout(() => void poll(), 2500);
     };
-    void poll(false);
-    const timer = window.setInterval(() => {
-      void poll(true);
-    }, 2500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [
-    lbEnabled,
-    project.id,
-    project.load_balancer?.lb_url,
-    project.load_balancer?.algorithm,
-    project.load_balancer?.health_path,
-    project.load_balancer?.health_interval_seconds,
-    project.load_balancer?.failure_threshold,
-    project.load_balancer?.success_threshold,
-  ]);
+    void poll();
+    return () => { disposed = true; window.clearTimeout(timer); };
+  }, [lbEnabled, loadLiveStatus]);
 
   const fallbackStatus = useMemo(
     () => buildEmptyProjectLBStatus(project, projectNodes),
     [project, projectNodes],
   );
 
-  const status: ProjectLBStatus =
-    lbEnabled && liveStatus?.project_id === project.id ? liveStatus : fallbackStatus;
+  const stale = Boolean(pollFailure) || lastSync?.projectId !== project.id;
+  const knownStatus = lbEnabled && liveStatus?.project_id === project.id ? liveStatus : fallbackStatus;
+  const status: ProjectLBStatus = stale ? { ...knownStatus, reachable: false } : knownStatus;
 
   const nodeById = useMemo(
     () => new Map(projectNodes.map((n) => [n.id, n])),
@@ -290,7 +272,7 @@ export function LoadBalancerView({
           lb_backend_port: item.port,
         });
       }
-      await loadLiveStatus(true);
+      await loadLiveStatus();
       onNotify?.({
         id: `lb-add-node-${Date.now()}`,
         type: "defense",
@@ -311,7 +293,7 @@ export function LoadBalancerView({
     setError(null);
     try {
       await onUpdateNode(backend.node_id, { lb_role: "standalone" });
-      await loadLiveStatus(true);
+      await loadLiveStatus();
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Không thể gỡ backend khỏi pool.",
@@ -350,12 +332,16 @@ export function LoadBalancerView({
           <div className="lb-status-cluster">
             <span
               className={`lb-conn-badge ${
-                !lbEnabled ? "paused" : status.reachable ? "online" : "offline"
+                !lbEnabled ? "paused" : status.reachable && status.sync_status === "synced" ? "online" : "offline"
               }`}
             >
               <i />
               {!lbEnabled
                 ? "LB Đang tắt"
+                : pollFailure ? "Dữ liệu cũ · đang kết nối lại"
+                : stale ? "Đang kiểm tra LB"
+                : status.sync_status === "pending" ? "Chờ đồng bộ cấu hình"
+                : status.sync_status === "error" ? "Cấu hình cần kiểm tra"
                 : status.reachable
                   ? "LB Đang hoạt động"
                   : "Mất kết nối LB"}
@@ -404,6 +390,14 @@ export function LoadBalancerView({
         </div>
       </div>
 
+      {lbEnabled && (
+        <p className="panel-sub" role="status" aria-live="polite">
+          {pollFailure
+            ? `Không thể cập nhật: ${pollFailure}. Các số liệu dưới đây là lần đọc cuối.`
+            : "Tự động cập nhật trạng thái LB."}
+          {lastSync?.projectId === project.id && ` Lần đọc Controller thành công: ${new Date(lastSync.at).toLocaleTimeString("vi-VN")}.`}
+        </p>
+      )}
       {error && (
         <div className="feedback-banner feedback-error" role="alert">
           <AlertTriangle size={16} />

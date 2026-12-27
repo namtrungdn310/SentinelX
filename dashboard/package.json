@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint --deny-warnings",
-    "test:ui": "node scripts/check-ui.mjs",
+    "test:ui": "node scripts/check-ui.mjs && node scripts/check-realtime.mjs",
     "test:dev": "node scripts/check-dev.mjs",
     "preview": "vite preview"
   },

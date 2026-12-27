@@ -49,9 +49,17 @@ export function useWebSocket({ onMessage, enabled = true }: Options = {}) {
       socket = current;
       current.onopen = () => {
         if (disposed) return;
+        started = null;
         setConnection({ socket: current, latencyMs: null });
         ping = window.setInterval(() => {
           if (current.readyState === WebSocket.OPEN) {
+            if (started !== null) {
+              if (performance.now() - started >= 20000) {
+                setConnection(null);
+                current.close();
+              }
+              return;
+            }
             started = performance.now();
             current.send(JSON.stringify({ event: "ping" }));
           }

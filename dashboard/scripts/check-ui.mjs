@@ -1109,9 +1109,9 @@ try {
         }));
         assert.ok(!editNetHtml.includes('value="0"'));
         assert.ok(editNetHtml.includes('value="1440"'));
-        assert.ok(!editNetHtml.includes('-action"'));
+        assert.ok(editNetHtml.includes('-action"'));
         assert.ok(!editNetHtml.includes("Hành động áp dụng khi bật"));
-        assert.ok(!editNetHtml.includes("ALERT_ONLY"));
+        assert.ok(editNetHtml.includes("ALERT_ONLY"));
         assert.ok(!editNetHtml.includes("CLEAR_OS_CACHE"));
 
         const cpuPol = TEST_POLICIES.find((p) => p.event_type === "cpu_threshold_detector");
@@ -1124,7 +1124,7 @@ try {
         assert.ok(editCpuHtml.includes('-action"'));
         assert.ok(!editCpuHtml.includes("CLEAR_OS_CACHE"));
         assert.ok(editCpuHtml.includes("ALERT_ONLY"));
-        assert.ok(editCpuHtml.includes("RESTART_SERVICE"));
+        assert.ok(!editCpuHtml.includes("RESTART_SERVICE"));
 
         const memPol = TEST_POLICIES.find((p) => p.event_type === "memory_exhaustion_detector");
         const editMemHtml = renderToStaticMarkup(createElement(EditPolicyModal, {
@@ -1134,10 +1134,10 @@ try {
             onPolicyUpdated: noop,
         }));
         assert.ok(editMemHtml.includes('-action"'));
-        assert.ok(editMemHtml.includes("CLEAR_OS_CACHE"));
-        assert.ok(editMemHtml.includes("RESTART_SERVICE"));
+        assert.ok(!editMemHtml.includes("CLEAR_OS_CACHE"));
+        assert.ok(!editMemHtml.includes("RESTART_SERVICE"));
         assert.ok(!editMemHtml.includes("hoặc tiến trình"));
-        assert.ok(!editMemHtml.includes("ALERT_ONLY"));
+        assert.ok(editMemHtml.includes("ALERT_ONLY"));
 
         const whitelistHtml = renderToStaticMarkup(createElement(AddWhitelistModal, {
             isOpen: true,

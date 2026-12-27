@@ -22,6 +22,7 @@ class ProjectRepository:
         description: str | None = None,
         project_id: uuid.UUID | None = None,
         lb_config: dict[str, Any] | None = None,
+        lb_endpoint: str | None = None,
     ) -> ProjectModel:
         """Create a new Project record in database."""
         project = ProjectModel(
@@ -29,6 +30,7 @@ class ProjectRepository:
             name=name.strip(),
             description=description.strip() if description else None,
             lb_config=lb_config or {},
+            lb_endpoint=lb_endpoint,
         )
         self._session.add(project)
         await self._session.flush()
@@ -38,6 +40,26 @@ class ProjectRepository:
         """Flush updates on an existing Project record."""
         await self._session.flush()
         return project
+
+    async def lock(self, project_id: uuid.UUID) -> ProjectModel | None:
+        return (
+            await self._session.execute(
+                select(ProjectModel)
+                .where(ProjectModel.id == project_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+
+    async def endpoint_owner(self, endpoint: str) -> ProjectModel | None:
+        return (
+            await self._session.execute(
+                select(ProjectModel).where(ProjectModel.lb_endpoint == endpoint)
+            )
+        ).scalar_one_or_none()
+
+    async def commit(self) -> None:
+        await self._session.commit()
 
     async def get_by_id(self, project_id: uuid.UUID) -> ProjectModel | None:
         """Get a Project by its UUID."""

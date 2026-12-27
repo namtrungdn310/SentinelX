@@ -1,0 +1,32 @@
+[Unit]
+Description=SentinelX isolated demo backend workload
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/demo-webapp
+Environment=PORT=8080
+Environment=SENTINELX_LAB_MAX_MEMORY_MB=256
+EnvironmentFile=-/etc/sentinelx-demo-workload.env
+ExecStart=/opt/demo-webapp/.venv/bin/python /opt/demo-webapp/app.py
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=10
+TasksMax=64
+MemoryMax=768M
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target
