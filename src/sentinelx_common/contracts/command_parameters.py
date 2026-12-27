@@ -1,7 +1,6 @@
 """Bounded, canonical command parameters shared by Controller and Agent."""
 
 import ipaddress
-import re
 from typing import Any
 
 SUPPORTED_ACTIONS = frozenset(
@@ -9,9 +8,6 @@ SUPPORTED_ACTIONS = frozenset(
         "BLOCK_IP_NFTABLES",
         "UNBLOCK_IP_NFTABLES",
         "ALERT_ONLY",
-        "RESTART_SERVICE",
-        "CLEAR_OS_CACHE",
-        "ADAPTIVE",
     }
 )
 PROTECTED_SYSTEM_SERVICES = frozenset(
@@ -55,29 +51,6 @@ def normalize_command(
     normalized = dict(payload)
     if action_type == "ALERT_ONLY":
         return None, normalized
-    if action_type == "CLEAR_OS_CACHE":
-        return "os-cache", normalized
-    if action_type == "ADAPTIVE":
-        raw_svc = normalized.get("service_name") or normalized.get("target")
-        if isinstance(raw_svc, str) and raw_svc.strip() and raw_svc.strip() != "adaptive":
-            clean_name = raw_svc.strip()
-            if not re.fullmatch(r"[a-zA-Z0-9_\-\.]{1,64}", clean_name):
-                raise ValueError(f"Invalid service identifier: {clean_name}")
-            normalized["service_name"] = clean_name
-            normalized["target"] = clean_name
-            return clean_name, normalized
-        return (target_ip or "adaptive"), normalized
-    if action_type == "RESTART_SERVICE":
-        service_name = normalized.get("service_name") or normalized.get("target") or target_ip
-        if not service_name or not isinstance(service_name, str):
-            raise ValueError("Service name is required for RESTART_SERVICE")
-        clean_name = service_name.strip()
-        if not re.fullmatch(r"[a-zA-Z0-9_\-\.]{1,64}", clean_name):
-            raise ValueError(f"Invalid service identifier: {clean_name}")
-        normalized["service_name"] = clean_name
-        normalized["target"] = clean_name
-        return clean_name, normalized
-
     if target_ip is None:
         raise ValueError("Target IP is required")
     try:

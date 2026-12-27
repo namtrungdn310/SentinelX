@@ -99,6 +99,8 @@ class NodeUpdateRequest(SentinelXBaseModel):
 class NodeResponse(SentinelXBaseModel):
     """Response data with node details."""
 
+    lb_admin_enabled: bool = True
+
     agent_capabilities: dict[str, Any] = Field(default_factory=dict)
 
     node_id: str = Field(

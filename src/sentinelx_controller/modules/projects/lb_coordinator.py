@@ -80,6 +80,7 @@ class ProjectLBCoordinator:
                     "name": node.hostname,
                     "weight": 1,
                     "health_path": health_path,
+                    "admin_enabled": node.lb_admin_enabled,
                 }
             )
             fallback_items.append(
@@ -90,7 +91,7 @@ class ProjectLBCoordinator:
                     weight=1,
                     health_path=health_path,
                     is_healthy=False,
-                    admin_enabled=True,
+                    admin_enabled=node.lb_admin_enabled,
                     health_state="unknown",
                 )
             )
@@ -100,8 +101,10 @@ class ProjectLBCoordinator:
     def _config_body(
         lb_cfg: ProjectLBConfigContract,
         backends_payload: list[dict[str, Any]],
+        project_id: str,
     ) -> dict[str, Any]:
         return {
+            "owner_project_id": project_id,
             "algorithm": lb_cfg.algorithm,
             "backends": backends_payload,
             "health_check": {
@@ -180,16 +183,12 @@ class ProjectLBCoordinator:
             lb_url=self._resolve_lb_url(lb_cfg),
             algorithm=algo,
             reachable=True,
-            sync_status=(
-                "synced" if sync_status == "synced" else "error"
-            ),
+            sync_status=("synced" if sync_status == "synced" else "error"),
             sync_message=sync_message,
             health_check=dict(hc),
             total_backends=int(pool.get("total_backends") or len(backends)),
             healthy_backends=int(pool.get("healthy_backends") or 0),
-            routable_backends=int(
-                pool.get("routable_backends") or pool.get("healthy_backends") or 0
-            ),
+            routable_backends=int(pool.get("routable_backends", pool.get("healthy_backends", 0))),
             admin_disabled_backends=int(pool.get("admin_disabled_backends") or 0),
             total_in_flight=int(pool.get("total_in_flight") or 0),
             total_requests=int(pool.get("total_requests") or 0),
@@ -198,229 +197,136 @@ class ProjectLBCoordinator:
             backends=backends,
         )
 
-    async def get_status(self, project_id: str) -> ProjectLBStatusResponse:
-        """Query runtime status from sentinelx_lb, auto-healing drift if DB has pool."""
-        project = await self._projects.get_project(project_id)
-        lb_cfg = project.load_balancer
-        if not lb_cfg.enabled:
-            return ProjectLBStatusResponse(
-                project_id=project_id,
-                enabled=False,
-                lb_url=lb_cfg.lb_url,
-                algorithm=lb_cfg.algorithm,
-                reachable=False,
-                sync_status="disabled",
-            )
+    async def _runtime(self, url: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        async with aiohttp.ClientSession(timeout=self._timeout) as session:
+            async with session.request(
+                "PUT" if body is not None else "GET",
+                url + ("/lb/admin/config" if body is not None else "/lb/status"),
+                json=body,
+                headers=self._headers(),
+            ) as response:
+                if response.status >= 400:
+                    raise HTTPException(response.status, (await response.text())[:200])
+                raw = await response.json()
+                if not isinstance(raw, dict):
+                    raise ValueError("Invalid LB status")
+                return raw
 
-        backends_payload, url_to_node_id, fallback_items = await self._build_desired_payload(
-            project_id, lb_cfg
+    @staticmethod
+    def _matches(raw: dict[str, Any], desired: dict[str, Any]) -> bool:
+        pool = raw.get("pool", {})
+        actual = pool.get("backends", []) if isinstance(pool, dict) else []
+        fields = ("url", "name", "weight", "health_path", "admin_enabled")
+
+        def normalized(items: list[dict[str, Any]]) -> list[tuple[str, ...]]:
+            return sorted(tuple(str(item.get(key)) for key in fields) for item in items)
+
+        health = raw.get("health_check", {})
+        return (
+            raw.get("owner_project_id") == desired["owner_project_id"]
+            and raw.get("algorithm") == desired["algorithm"]
+            and normalized(actual) == normalized(desired["backends"])
+            and all(health.get(key) == value for key, value in desired["health_check"].items())
         )
-        target_lb_url = self._resolve_lb_url(lb_cfg)
-        if not target_lb_url:
+
+    async def _status(self, project_id: str, *, synchronize: bool) -> ProjectLBStatusResponse:
+        project = (
+            await self._projects.lock_lb(project_id)
+            if synchronize
+            else await self._projects.get_project(project_id)
+        )
+        config = project.load_balancer
+        # A previously disabled LB retains its endpoint claim until cleanup succeeds.
+        url = project.lb_endpoint
+        if synchronize and config.enabled and url is None:
+            await self._projects.update_lb_config(project_id, config)
+            await self._projects.commit_changes()
+            project = await self._projects.lock_lb(project_id)
+            url = project.lb_endpoint
+        payload, node_ids, fallback = await self._build_desired_payload(project_id, config)
+        if not config.enabled and url is None:
+            return ProjectLBStatusResponse(
+                project_id=project_id, enabled=False, sync_status="disabled"
+            )
+        if url is None:
             return ProjectLBStatusResponse(
                 project_id=project_id,
-                enabled=True,
-                lb_url=None,
-                algorithm=lb_cfg.algorithm,
-                reachable=False,
+                enabled=config.enabled,
                 sync_status="error",
-                sync_message=(
-                    "Hệ thống chưa cấu hình SENTINELX_DEFAULT_LB_URL và dự án chưa đặt "
-                    "Endpoint LB riêng."
-                ),
-                total_backends=len(fallback_items),
-                backends=fallback_items,
+                sync_message="Configure an exclusive LB endpoint before synchronization.",
+                total_backends=len(fallback),
+                backends=fallback,
             )
-
+        desired = self._config_body(config, payload, project_id)
         try:
-            async with aiohttp.ClientSession(timeout=self._timeout) as session:
-                async with session.get(f"{target_lb_url}/lb/status") as resp:
-                    if resp.status >= 400:
-                        text = await resp.text()
-                        return ProjectLBStatusResponse(
-                            project_id=project_id,
-                            enabled=True,
-                            lb_url=target_lb_url,
-                            algorithm=lb_cfg.algorithm,
-                            reachable=False,
-                            sync_status="error",
-                            sync_message=f"LB trả về HTTP {resp.status}: {text[:160]}",
-                            total_backends=len(fallback_items),
-                            backends=fallback_items,
-                        )
-                    raw: dict[str, Any] = await resp.json()
-
-                # Auto-reconcile if LB restarted with empty/drifted pool or algorithm.
-                raw_pool = raw.get("pool")
-                pool: dict[str, Any] = raw_pool if isinstance(raw_pool, dict) else {}
-                raw_list = pool.get("backends")
-                live_items = raw_list if isinstance(raw_list, list) else []
-                live_urls = [
-                    str(b.get("url") or "").rstrip("/")
-                    for b in live_items
-                    if isinstance(b, dict)
-                ]
-                expected_urls = [str(b["url"]).rstrip("/") for b in backends_payload]
-                if (
-                    raw.get("algorithm") != lb_cfg.algorithm
-                    or sorted(live_urls) != sorted(expected_urls)
-                ):
-                    async with session.put(
-                        f"{target_lb_url}/lb/admin/config",
-                        json=self._config_body(lb_cfg, backends_payload),
-                        headers=self._headers(),
-                    ) as sync_resp:
-                        if sync_resp.status < 400:
-                            raw = await sync_resp.json()
-                        else:
-                            detail = await sync_resp.text()
-                            return self._map_status_response(
-                                project_id,
-                                lb_cfg,
-                                raw,
-                                url_to_node_id,
-                                sync_status="error",
-                                sync_message=(
-                                    f"Đồng bộ cấu hình LB thất bại ({sync_resp.status}): "
-                                    f"{detail[:160]}"
-                                ),
-                            )
-            return self._map_status_response(project_id, lb_cfg, raw, url_to_node_id)
-        except (aiohttp.ClientError, TimeoutError, OSError) as err:
+            raw = await self._runtime(url)
+            owner = raw.get("owner_project_id")
+            if owner is not None and owner != project_id:
+                raise HTTPException(409, "LB runtime is owned by another project")
+            if synchronize:
+                if config.enabled:
+                    if not self._matches(raw, desired):
+                        raw = await self._runtime(url, desired)
+                else:
+                    await self._runtime(
+                        url,
+                        {
+                            "owner_project_id": project_id,
+                            "release_owner": True,
+                            "backends": [],
+                            "health_check": {"enabled": False},
+                        },
+                    )
+                    await self._projects.release_endpoint(project_id)
+                    await self._projects.commit_changes()
+                    return ProjectLBStatusResponse(
+                        project_id=project_id,
+                        enabled=False,
+                        lb_url=url,
+                        sync_status="disabled",
+                    )
+            matched = config.enabled and self._matches(raw, desired)
+            result = self._map_status_response(
+                project_id,
+                config,
+                raw,
+                node_ids,
+                sync_status="synced" if matched else "error",
+                sync_message=None
+                if matched
+                else "Desired configuration is pending reconciliation.",
+            )
+            return result.model_copy(
+                update={"lb_url": url, "sync_status": "synced" if matched else "pending"}
+            )
+        except (aiohttp.ClientError, TimeoutError, OSError, ValueError, HTTPException) as error:
+            conflict = isinstance(error, HTTPException)
             return ProjectLBStatusResponse(
                 project_id=project_id,
-                enabled=True,
-                lb_url=target_lb_url,
-                algorithm=lb_cfg.algorithm,
-                reachable=False,
-                sync_status="unreachable",
-                sync_message=f"Không thể kết nối tới Load Balancer ({type(err).__name__})",
-                total_backends=len(fallback_items),
-                backends=fallback_items,
+                enabled=config.enabled,
+                lb_url=url,
+                algorithm=config.algorithm,
+                reachable=conflict,
+                sync_status="error" if conflict else "unreachable",
+                sync_message=str(error.detail)
+                if isinstance(error, HTTPException)
+                else f"LB unavailable ({type(error).__name__})",
+                total_backends=len(fallback),
+                backends=fallback,
             )
+
+    async def get_status(self, project_id: str) -> ProjectLBStatusResponse:
+        """Read runtime/desired state without changing the LB."""
+        return await self._status(project_id, synchronize=False)
 
     async def sync_project_lb(self, project_id: str) -> ProjectLBStatusResponse:
-        """Push project algorithm, health config, and LB backend nodes to sentinelx_lb."""
-        project = await self._projects.get_project(project_id)
-        lb_cfg = project.load_balancer
-        if not lb_cfg.enabled:
-            target_lb_url = self._resolve_lb_url(lb_cfg)
-            if target_lb_url:
-                await self._clear_disabled_lb(project_id, lb_cfg, target_lb_url)
-            return ProjectLBStatusResponse(
-                project_id=project_id,
-                enabled=False,
-                lb_url=lb_cfg.lb_url,
-                algorithm=lb_cfg.algorithm,
-                reachable=False,
-                sync_status="disabled",
-            )
-
-        backends_payload, url_to_node_id, fallback_items = await self._build_desired_payload(
-            project_id, lb_cfg
-        )
-        target_lb_url = self._resolve_lb_url(lb_cfg)
-        if not target_lb_url:
-            return ProjectLBStatusResponse(
-                project_id=project_id,
-                enabled=True,
-                lb_url=None,
-                algorithm=lb_cfg.algorithm,
-                reachable=False,
-                sync_status="error",
-                sync_message=(
-                    "Hệ thống chưa cấu hình SENTINELX_DEFAULT_LB_URL và dự án chưa đặt "
-                    "Endpoint LB riêng."
-                ),
-                total_backends=len(fallback_items),
-                backends=fallback_items,
-            )
-
-        try:
-            async with aiohttp.ClientSession(timeout=self._timeout) as session:
-                async with session.put(
-                    f"{target_lb_url}/lb/admin/config",
-                    json=self._config_body(lb_cfg, backends_payload),
-                    headers=self._headers(),
-                ) as resp:
-                    if resp.status >= 400:
-                        detail = await resp.text()
-                        return ProjectLBStatusResponse(
-                            project_id=project_id,
-                            enabled=True,
-                            lb_url=target_lb_url,
-                            algorithm=lb_cfg.algorithm,
-                            reachable=True,
-                            sync_status="error",
-                            sync_message=f"LB từ chối đồng bộ (HTTP {resp.status}): {detail[:160]}",
-                            total_backends=len(fallback_items),
-                            backends=fallback_items,
-                        )
-                    raw: dict[str, Any] = await resp.json()
-                    return self._map_status_response(project_id, lb_cfg, raw, url_to_node_id)
-        except (aiohttp.ClientError, TimeoutError, OSError) as err:
-            logger.warning("LB sync skipped (unreachable) project=%s: %s", project_id, err)
-            return ProjectLBStatusResponse(
-                project_id=project_id,
-                enabled=True,
-                lb_url=target_lb_url,
-                algorithm=lb_cfg.algorithm,
-                reachable=False,
-                sync_status="unreachable",
-                sync_message=(
-                    f"Đã lưu cấu hình nhưng chưa kết nối được tới LB ({type(err).__name__})"
-                ),
-                total_backends=len(fallback_items),
-                backends=fallback_items,
-            )
-
-    async def _clear_disabled_lb(
-        self,
-        project_id: str,
-        lb_cfg: ProjectLBConfigContract,
-        target_lb_url: str,
-    ) -> None:
-        """Clear backends and pause probing on sentinelx_lb when this project disables LB."""
-        try:
-            backends_payload, _, _ = await self._build_desired_payload(project_id, lb_cfg)
-            project_urls = {str(b["url"]).rstrip("/") for b in backends_payload}
-            async with aiohttp.ClientSession(timeout=self._timeout) as session:
-                async with session.get(f"{target_lb_url}/lb/status") as status_resp:
-                    if status_resp.status >= 400:
-                        return
-                    raw = await status_resp.json(content_type=None)
-                raw_pool = raw.get("pool") if isinstance(raw, dict) else None
-                live_items = raw_pool.get("backends") if isinstance(raw_pool, dict) else None
-                live_urls = {
-                    str(item.get("url") or "").rstrip("/")
-                    for item in (live_items or [])
-                    if isinstance(item, dict)
-                }
-                if lb_cfg.lb_url or (live_urls and live_urls & project_urls):
-                    await session.put(
-                        f"{target_lb_url}/lb/admin/config",
-                        json={
-                            "algorithm": lb_cfg.algorithm,
-                            "backends": [],
-                            "health_check": {
-                                "enabled": False,
-                                "path": lb_cfg.health_path,
-                                "interval_seconds": lb_cfg.health_interval_seconds,
-                                "failure_threshold": lb_cfg.failure_threshold,
-                                "success_threshold": lb_cfg.success_threshold,
-                            },
-                        },
-                        headers=self._headers(),
-                    )
-        except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as err:
-            logger.debug("LB disable cleanup skipped project=%s: %s", project_id, err)
+        """Commit desired changes before any remote side effect, then reconcile latest state."""
+        await self._projects.commit_changes()
+        return await self._status(project_id, synchronize=True)
 
     async def switch_algorithm(
-        self,
-        project_id: str,
-        algorithm: LBAlgorithmType,
+        self, project_id: str, algorithm: LBAlgorithmType
     ) -> ProjectLBStatusResponse:
-        """Persist updated algorithm in PostgreSQL and apply it immediately on sentinelx_lb."""
         await self._projects.update_lb_algorithm(project_id, algorithm)
         return await self.sync_project_lb(project_id)
 
@@ -430,61 +336,25 @@ class ProjectLBCoordinator:
         node_id: str,
         request: LBBackendStateUpdateRequest,
     ) -> ProjectLBStatusResponse:
-        """Manually enable or drain/eject a specific LB backend node."""
-        project = await self._projects.get_project(project_id)
-        lb_cfg = project.load_balancer
-        target_lb_url = self._resolve_lb_url(lb_cfg)
-        if not lb_cfg.enabled or not target_lb_url:
-            raise HTTPException(409, "Load Balancer is not enabled or configured for this project")
-
+        project = await self._projects.lock_lb(project_id)
+        if not project.load_balancer.enabled or not project.lb_endpoint:
+            raise HTTPException(409, "Load Balancer is not enabled or configured")
         node = await self._nodes.get_node(node_id)
-        if node.project_id != project_id:
-            raise HTTPException(404, "Node does not belong to this project")
-        if node.lb_role != "lb_backend":
-            raise HTTPException(409, "Node is not configured as an LB backend")
-
-        target_url = _backend_url(node)
-        try:
-            async with aiohttp.ClientSession(timeout=self._timeout) as session:
-                async with session.post(
-                    f"{target_lb_url}/lb/admin/backends/state",
-                    json={
-                        "identifier": target_url,
-                        "enabled": request.enabled,
-                        "force": request.force,
-                    },
-                    headers=self._headers(),
-                ) as resp:
-                    if resp.status == 409:
-                        data = await resp.json()
-                        raise HTTPException(
-                            409,
-                            data.get("error") or "Cannot disable last healthy backend",
-                        )
-                    if resp.status == 404:
-                        # Pool was not yet pushed; sync pool then retry state update once
-                        await self.sync_project_lb(project_id)
-                        async with session.post(
-                            f"{target_lb_url}/lb/admin/backends/state",
-                            json={
-                                "identifier": target_url,
-                                "enabled": request.enabled,
-                                "force": request.force,
-                            },
-                            headers=self._headers(),
-                        ) as retry_resp:
-                            if retry_resp.status >= 400:
-                                detail = await retry_resp.text()
-                                raise HTTPException(retry_resp.status, detail[:200])
-                    elif resp.status >= 400:
-                        detail = await resp.text()
-                        raise HTTPException(resp.status, detail[:200])
-        except HTTPException:
-            raise
-        except (aiohttp.ClientError, TimeoutError, OSError) as err:
-            raise HTTPException(
-                502,
-                f"Không thể kết nối tới Load Balancer để cập nhật backend ({type(err).__name__})",
-            ) from err
-
-        return await self.get_status(project_id)
+        if node.project_id != project_id or node.lb_role != "lb_backend":
+            raise HTTPException(404, "Node is not an LB backend of this project")
+        if not request.enabled and not request.force and node.lb_admin_enabled:
+            status = await self.get_status(project_id)
+            if not status.reachable or status.sync_status != "synced":
+                raise HTTPException(
+                    409, "Synchronize a reachable LB before draining, or explicitly force"
+                )
+            target = next((item for item in status.backends if item.node_id == node_id), None)
+            if (
+                target
+                and target.is_healthy
+                and target.admin_enabled
+                and status.routable_backends <= 1
+            ):
+                raise HTTPException(409, "Cannot drain the last healthy backend without force")
+        await self._nodes.set_lb_admin_enabled(node_id, request.enabled)
+        return await self.sync_project_lb(project_id)

@@ -90,6 +90,8 @@ class TelemetryService:
             received_at=now,
             samples=request.samples,
         )
+        if count == 0:
+            return MetricBatchResponse(status="ok", processed_count=0, received_at=now)
 
         if self._realtime_hub is not None:
             metric_payload = RealtimeMetricPayload(
@@ -227,6 +229,12 @@ class TelemetryService:
                 disk_percent=r.disk_usage_pct,
                 network_rx_bytes=r.network_rx_bytes,
                 network_tx_bytes=r.network_tx_bytes,
+                top_process_name=r.top_process_name,
+                top_process_pid=r.top_process_pid,
+                top_process_cpu_percent=r.top_process_cpu_percent,
+                top_process_memory_percent=r.top_process_memory_percent,
+                top_process_count=r.top_process_count,
+                top_process_cgroup=r.top_process_cgroup,
             )
             for r in records
         ]

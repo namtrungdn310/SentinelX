@@ -3,7 +3,17 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, Float, ForeignKey, Index, Integer, Uuid
+from sqlalchemy import (
+    BigInteger,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    Uuid,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sentinelx_controller.infrastructure.database.base import Base
@@ -14,6 +24,7 @@ class TelemetryMetricSampleModel(Base):
 
     __tablename__ = "telemetry_metric_samples"
     __table_args__ = (
+        UniqueConstraint("node_id", "observed_at", name="uq_metric_node_observed"),
         Index("idx_telemetry_node_time", "node_id", "observed_at"),
         Index("idx_telemetry_retention", "received_at"),
     )
@@ -56,3 +67,9 @@ class TelemetryMetricSampleModel(Base):
         BigInteger,
         nullable=True,
     )
+    top_process_name: Mapped[str | None] = mapped_column(String(64))
+    top_process_pid: Mapped[int | None] = mapped_column(Integer)
+    top_process_cpu_percent: Mapped[float | None] = mapped_column(Float)
+    top_process_memory_percent: Mapped[float | None] = mapped_column(Float)
+    top_process_count: Mapped[int | None] = mapped_column(Integer)
+    top_process_cgroup: Mapped[str | None] = mapped_column(String(128))

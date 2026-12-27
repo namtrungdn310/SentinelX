@@ -34,12 +34,12 @@ erDiagram
 ## 2. Danh mục 14 bảng
 
 ### Registry & LB Control Plane
-1. **`projects`**: `id` (PK), `name` (unique), `description`, `lb_config` (JSONB), `created_at`, `updated_at`.
-2. **`nodes`**: `id` (PK), `project_id` (FK), `hostname`, `ip_address`, `os_info`, `lb_role` (`standalone` | `lb_backend`), `lb_backend_port`, `lb_health_path`, `agent_version`, `agent_capabilities` (JSONB — lưu hardware info & node settings preset), `status`, `last_seen_at`, `created_at`, `updated_at`.
+1. **`projects`**: `id` (PK), `name` (unique), `description`, `lb_config` (JSONB), `lb_endpoint` (nullable unique, endpoint chuẩn hóa đang được project sở hữu), `created_at`, `updated_at`.
+2. **`nodes`**: `id` (PK), `project_id` (FK), `hostname`, `ip_address`, `os_info`, `lb_role` (`standalone` | `lb_backend`), `lb_backend_port`, `lb_health_path`, `lb_admin_enabled` (desired drain state), `agent_version`, `agent_capabilities` (JSONB — hardware, runtime readiness và settings), `status`, `last_seen_at`, `created_at`, `updated_at`.
 3. **`agent_enrollments`**: `id` (PK), `node_id` (FK), `enrollment_token` (unique), `status`, `agent_id`, `expires_at`, `enrolled_at`, `created_at`, `updated_at`.
 
 ### Telemetry
-4. **`telemetry_metric_samples`**: `id` (PK), `node_id` (FK), `observed_at`, `received_at`, `cpu_usage_pct`, `memory_usage_pct`, `disk_usage_pct` (nullable), `network_rx_bytes` (nullable), `network_tx_bytes` (nullable).
+4. **`telemetry_metric_samples`**: `id` (PK), `node_id` (FK), `observed_at`, `received_at`, `cpu_usage_pct`, `memory_usage_pct`, `disk_usage_pct` (nullable), `network_rx_bytes` (nullable), `network_tx_bytes` (nullable); nullable `top_process_name`, `top_process_pid`, `top_process_cpu_percent`, `top_process_memory_percent`, `top_process_count`, `top_process_cgroup`. Unique `(node_id, observed_at)` để retry không nhân đôi mẫu.
 5. **`telemetry_network_windows`**: Composite PK `(node_id, window_id)`, `window_start`, `window_end`, `received_at`, `interface`, `features` (JSONB), `omitted_packets`, `skipped_windows`.
 
 ### Detection & Incidents
@@ -50,8 +50,8 @@ erDiagram
 ### Policy, Defense & Recovery
 9. **`defense_policies`**: `id` (PK), `project_id` (FK), `name`, `event_type`, `action_type`, `target_params` (JSONB), `is_auto_execute`, `cooldown_seconds`, `block_duration_seconds`, `enabled`, `priority`.
 10. **`ip_whitelist`**: `id` (PK), `project_id` (FK), `ip_or_cidr`, `description`, `created_at`.
-11. **`policy_decisions`**: `id` (PK), `node_id` (FK), `event_id` (FK nullable), `created_at`, `snapshot` (JSONB — audit trail).
-12. **`policy_execution_state`**: Composite PK `(key, node_id)`, `last_authorized_at` (cooldown bền vững xuyên restart/multi-worker).
+11. **`policy_decisions`**: `id` (PK), `node_id` (FK), `event_id` (String(36), không có FK), `created_at`, `snapshot` (JSONB — audit trail).
+12. **`policy_execution_state`**: `key` (PK, hash scope node/policy/target), `node_id` (FK, index), `last_authorized_at` (cooldown bền vững xuyên restart/multi-worker).
 13. **`defense_actions`**: `id` (PK), `incident_id` (FK nullable), `policy_id` (FK nullable), `node_id` (FK), `action_type`, `target_ip`, `command_payload` (JSONB), `status`, `agent_ack_at`, `error_message`, `created_at`, `expires_at`, `leased_until`, `delivery_token`, `attempts`, `applied_at`, `executed_at`, `effective_until`, `execution_metadata` (JSONB).
 14. **`recovery_actions`**: `id` (PK), `defense_action_id` (FK), `incident_id` (FK nullable), `node_id` (FK nullable), `command_id`, `reason`, `status`, `executed_at`, `attempts`, `next_retry_at`, `error_message`, `resolution_done`.
 
@@ -71,6 +71,14 @@ erDiagram
 | `0009_m8_recovery_actions` | `recovery_actions` |
 | `0010_core_reliability` | Lease/token fencing, `policy_decisions`, `policy_execution_state`, `correlation_key`, `effective_until` |
 | `0011_lb_control_plane` | `projects.lb_config`, `nodes.lb_role`, `lb_backend_port`, `lb_health_path` |
+| `0012_level2_readiness` | Exclusive LB endpoint, durable drain, process metadata, metric deduplication/unique, `defense_actions.expires_at NOT NULL`, vô hiệu hóa policy cần quyền chưa hỗ trợ |
+
+`0012` giữ dòng có `id` lớn nhất khi dữ liệu cũ trùng `(node_id, observed_at)`;
+backfill expiry thiếu bằng `created_at` để không kéo dài lệnh cũ. Sao lưu trước nâng cấp.
+Nếu hai project đang bật cùng endpoint, migration dừng và rollback: tắt LB ở project
+không sử dụng trước khi chạy lại. Khi LB dùng endpoint mặc định, truyền
+`SENTINELX_DEFAULT_LB_URL` đúng vào tiến trình chạy Alembic.
+Downgrade không phục hồi bản sao metric đã loại và không tự bật lại policy bị tắt.
 
 ---
 

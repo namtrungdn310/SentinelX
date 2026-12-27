@@ -36,10 +36,7 @@ def test_unimplemented_actions_never_become_executable_commands(action: str) -> 
         normalize_command(action, "198.51.100.1", {})
 
 
-def test_restart_service_and_clear_cache_are_supported_commands() -> None:
-    target, payload = normalize_command("RESTART_SERVICE", None, {"service_name": "backend-worker"})
-    assert target == "backend-worker"
-    assert payload["service_name"] == "backend-worker"
-
-    cache_target, _ = normalize_command("CLEAR_OS_CACHE", None, {})
-    assert cache_target == "os-cache"
+@pytest.mark.parametrize("action", ["RESTART_SERVICE", "CLEAR_OS_CACHE", "ADAPTIVE"])
+def test_privileged_resource_actions_are_unavailable(action: str) -> None:
+    with pytest.raises(ValueError, match="not supported"):
+        normalize_command(action, None, {"service_name": "backend-worker"})

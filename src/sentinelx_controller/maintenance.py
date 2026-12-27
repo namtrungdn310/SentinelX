@@ -26,6 +26,7 @@ from sentinelx_controller.modules.policy.engine import PolicyEngine
 from sentinelx_controller.modules.policy.maintenance import prune_cooldowns, prune_decisions
 from sentinelx_controller.modules.policy.repository import PolicyRepository
 from sentinelx_controller.modules.policy.service import PolicyService
+from sentinelx_controller.modules.projects.lb_coordinator import ProjectLBCoordinator
 from sentinelx_controller.modules.projects.repository import ProjectRepository
 from sentinelx_controller.modules.projects.service import ProjectService
 from sentinelx_controller.modules.recovery.repository import RecoveryRepository
@@ -99,11 +100,56 @@ async def run_supervisor_tick(
         offline_nodes = await node_service.sweep_stale_offline_nodes()
 
     await bg_tasks()
+    synced = await reconcile_load_balancers(settings, session_factory, hub)
     return {
         "expired_commands": len(expired_cmds),
         "reverted_actions": len(reverted),
         "offline_nodes": len(offline_nodes),
+        "synced_load_balancers": synced,
     }
+
+
+async def reconcile_load_balancers(
+    settings: ControllerSettings,
+    session_factory: async_sessionmaker[AsyncSession],
+    hub: RealtimeHub,
+) -> int:
+    """Restore desired LB state without browser traffic; isolate each remote failure."""
+    async with session_factory() as session:
+        projects = await ProjectService(ProjectRepository(session)).list_projects()
+    synced = 0
+    for project in projects:
+        if not project.load_balancer.enabled and not project.lb_endpoint:
+            continue
+        try:
+            async with session_factory() as session:
+                projects_service = ProjectService(
+                    ProjectRepository(session), settings.default_lb_url
+                )
+                nodes = NodeService(
+                    NodeRepository(session),
+                    projects_service,
+                    AgentEnrollmentRepository(session),
+                    realtime_hub=hub,
+                )
+                coordinator = ProjectLBCoordinator(
+                    projects_service,
+                    nodes,
+                    settings.lb_admin_token,
+                    settings.default_lb_url,
+                )
+                status = await coordinator.sync_project_lb(project.project_id)
+                await session.commit()
+                synced += status.sync_status in {"synced", "disabled"}
+                if status.sync_status in {"unreachable", "error"}:
+                    logger.warning(
+                        "LB reconciliation project=%s status=%s",
+                        project.project_id,
+                        status.sync_status,
+                    )
+        except Exception:
+            logger.exception("LB reconciliation failed project=%s", project.project_id)
+    return synced
 
 
 async def run(settings: ControllerSettings, *, apply: bool, batches: int) -> list[dict[str, int]]:

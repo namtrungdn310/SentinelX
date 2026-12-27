@@ -15,7 +15,11 @@ from sentinelx_agent.config import AgentSettings
 from sentinelx_agent.defense.processor import CommandProcessor
 from sentinelx_agent.identity import AgentIdentity, AgentIdentityManager
 from sentinelx_agent.telemetry import TelemetryBatcher
-from sentinelx_common.contracts.agents import AgentEnrollRequest, HeartbeatRequest
+from sentinelx_common.contracts.agents import (
+    AgentEnrollRequest,
+    AgentRuntimeStatus,
+    HeartbeatRequest,
+)
 from sentinelx_common.contracts.telemetry import MetricBatchRequest
 
 logger = logging.getLogger("sentinelx_agent.daemon")
@@ -54,6 +58,13 @@ class AgentDaemon:
         self._runtime_network_window_seconds: int = int(settings.network_window_seconds)
         self._runtime_network_step_seconds: int = int(settings.network_step_seconds)
         self._hardware_info = self._collect_hardware_info()
+        self._runtime_status = AgentRuntimeStatus(
+            network="starting" if settings.network_capture_enabled else "disabled",
+        )
+
+    def _network_status(self, state: str, error: str | None) -> None:
+        self._runtime_status.network = "ready" if state == "ready" else "degraded"
+        self._runtime_status.network_error = error
 
     def _get_network_timing(self) -> tuple[int, int]:
         """Return active (window_seconds, step_seconds) synced from Controller heartbeats."""
@@ -197,6 +208,7 @@ class AgentDaemon:
                             self._client,
                             self._stop_event,
                             window_timing_getter=self._get_network_timing,
+                            status_callback=self._network_status,
                         )
                     )
                 )
@@ -227,6 +239,11 @@ class AgentDaemon:
                 executor_mode=self.settings.defense_executor_type,
                 supported_actions=self._command_processor.supported_actions,
                 hardware_info=self._hardware_info,
+                runtime_status=self._runtime_status.model_copy(
+                    update={
+                        "executor": self._command_processor.runtime_state,
+                    }
+                ),
             )
 
             try:
@@ -303,7 +320,10 @@ class AgentDaemon:
             # Thu thập metric trong worker thread - không bao giờ chặn asyncio event loop
             try:
                 sample = await asyncio.to_thread(self._collector.collect)
+                self._runtime_status.resource = "ready"
+                self._runtime_status.resource_observed_at = sample.observed_at
             except (OSError, psutil.Error) as err:
+                self._runtime_status.resource = "degraded"
                 logger.warning("Resource collection failed; retrying next interval: %s", err)
                 continue
             self._batcher.add(sample)

@@ -18,6 +18,8 @@ class LBAlgorithm(StrEnum):
 class BackendConfig(BaseModel):
     """Configuration for an upstream backend target."""
 
+    admin_enabled: bool | None = None
+
     url: str = Field(..., description="Base URL of upstream backend, e.g. http://10.0.1.20:8000")
     weight: int = Field(default=1, ge=1, description="Traffic weight for future weighted routing")
     name: str | None = Field(default=None, description="Optional human-readable backend label")

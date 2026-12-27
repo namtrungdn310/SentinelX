@@ -2,6 +2,13 @@
 
 Hướng dẫn triển khai Agent trên máy Linux thật / VM (Ubuntu 22.04/24.04, Debian 12) bằng `deploy/agent/manage.py`.
 
+Sau khi cài, ONLINE xác nhận heartbeat. Trong chi tiết máy chủ, kiểm tra riêng
+resource/capture/firewall readiness; capture cần đúng interface và NET_RAW,
+firewall cần mode nftables và NET_ADMIN. `manage.py check` kiểm tra cấu hình/cài đặt,
+không thay thế kiểm chứng service thật hoặc packet capture dưới systemd.
+CPU/RAM/disk hiện chỉ cảnh báo; restart service/xóa cache không được quảng bá.
+Hai laptop Windows + Ubuntu dùng hướng dẫn [Level 2](LEVEL2_RUNBOOK.md).
+
 ---
 
 ## 1. Self-Service Bundle (Khuyến nghị)

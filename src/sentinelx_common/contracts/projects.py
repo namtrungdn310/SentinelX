@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import Field, field_validator
 
 from sentinelx_common.contracts.base import SentinelXBaseModel
+from sentinelx_common.utils.urls import canonical_endpoint
 
 TelemetryProfileType = Literal["balanced", "high_sensitivity", "resource_saving"]
 LBAlgorithmType = Literal["round_robin", "least_in_flight"]
@@ -39,9 +40,7 @@ class ProjectLBConfigContract(SentinelXBaseModel):
         cleaned = value.strip().rstrip("/")
         if not cleaned:
             return None
-        if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
-            raise ValueError("lb_url must start with http:// or https://")
-        return cleaned
+        return canonical_endpoint(cleaned)
 
 
 class ProjectCreateRequest(SentinelXBaseModel):
@@ -76,6 +75,8 @@ class ProjectUpdateRequest(SentinelXBaseModel):
 
 class ProjectResponse(SentinelXBaseModel):
     """Response data with project details."""
+
+    lb_endpoint: str | None = None
 
     project_id: str = Field(
         ...,
@@ -140,7 +141,7 @@ class ProjectLBStatusResponse(SentinelXBaseModel):
     lb_url: str | None = None
     algorithm: LBAlgorithmType = "round_robin"
     reachable: bool = False
-    sync_status: Literal["disabled", "synced", "unreachable", "error"] = "disabled"
+    sync_status: Literal["disabled", "synced", "unreachable", "error", "pending"] = "disabled"
     sync_message: str | None = None
     health_check: dict[str, object] = Field(default_factory=dict)
     total_backends: int = 0

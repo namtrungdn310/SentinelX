@@ -1,11 +1,13 @@
 """Aiohttp application factory and route registration for SentinelX Load Balancer."""
 
+import asyncio
 import logging
 import secrets
+from dataclasses import dataclass
 from typing import Any
 
 from aiohttp import ClientSession, DummyCookieJar, web
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from sentinelx_lb.balancer import LoadBalancer
 from sentinelx_lb.config import BackendConfig, HealthCheckConfig, LBAlgorithm, LBSettings
@@ -22,15 +24,35 @@ BALANCER_KEY = web.AppKey("balancer", LoadBalancer)
 CLIENT_SESSION_KEY = web.AppKey("client_session", ClientSession)
 PROXY_HANDLER_KEY = web.AppKey("proxy_handler", ReverseProxyHandler)
 HEALTH_CHECKER_KEY = web.AppKey("health_checker", ActiveHealthChecker)
+CONFIG_LOCK_KEY = web.AppKey("config_lock", asyncio.Lock)
+
+
+@dataclass
+class ControlState:
+    owner_project_id: str | None = None
+
+
+OWNER_KEY = web.AppKey("control_state", ControlState)
+
+
+class ConfigUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    algorithm: LBAlgorithm | None = None
+    backends: list[BackendConfig] | None = None
+    health_check: HealthCheckConfig | None = None
+    owner_project_id: str | None = None
+    release_owner: bool = False
 
 
 async def health_check(_request: web.Request) -> web.Response:
     """Return health status of the Load Balancer daemon itself."""
-    return web.json_response({
-        "status": "healthy",
-        "service": "sentinelx-lb",
-        "version": "0.1.0",
-    })
+    return web.json_response(
+        {
+            "status": "healthy",
+            "service": "sentinelx-lb",
+            "version": "0.1.0",
+        }
+    )
 
 
 async def lb_status(request: web.Request) -> web.Response:
@@ -39,21 +61,24 @@ async def lb_status(request: web.Request) -> web.Response:
     pool = request.app[POOL_KEY]
     settings = request.app[SETTINGS_KEY]
 
-    return web.json_response({
-        "status": "active",
-        "service": "sentinelx-lb",
-        "algorithm": balancer.algorithm.value,
-        "listen_host": settings.host,
-        "listen_port": settings.port,
-        "health_check": {
-            "enabled": settings.health_check.enabled,
-            "path": settings.health_check.path,
-            "interval_seconds": settings.health_check.interval_seconds,
-            "failure_threshold": settings.health_check.failure_threshold,
-            "success_threshold": settings.health_check.success_threshold,
-        },
-        "pool": pool.stats(),
-    })
+    return web.json_response(
+        {
+            "status": "active",
+            "service": "sentinelx-lb",
+            "algorithm": balancer.algorithm.value,
+            "owner_project_id": request.app[OWNER_KEY].owner_project_id,
+            "listen_host": settings.host,
+            "listen_port": settings.port,
+            "health_check": {
+                "enabled": settings.health_check.enabled,
+                "path": settings.health_check.path,
+                "interval_seconds": settings.health_check.interval_seconds,
+                "failure_threshold": settings.health_check.failure_threshold,
+                "success_threshold": settings.health_check.success_threshold,
+            },
+            "pool": pool.stats(),
+        }
+    )
 
 
 async def proxy_dispatcher(request: web.Request) -> web.StreamResponse:
@@ -79,58 +104,39 @@ def _authorize_admin(request: web.Request) -> web.Response | None:
 
 
 async def update_lb_config(request: web.Request) -> web.Response:
-    """Hot-update routing algorithm, backend pool, and health check settings."""
+    """Validate all fields and ownership before atomically publishing a new configuration."""
     denied = _authorize_admin(request)
     if denied is not None:
         return denied
-
     try:
-        payload: dict[str, Any] = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
-
-    settings = request.app[SETTINGS_KEY]
-    balancer = request.app[BALANCER_KEY]
-    pool = request.app[POOL_KEY]
-    health_checker = request.app[HEALTH_CHECKER_KEY]
-
-    if "algorithm" in payload and payload["algorithm"] is not None:
-        try:
-            algo = LBAlgorithm(str(payload["algorithm"]))
-        except ValueError:
-            return web.json_response(
-                {"error": f"Unsupported algorithm: {payload['algorithm']}"},
-                status=422,
-            )
-        balancer.set_algorithm(algo)
-        settings.algorithm = algo
-
-    if "backends" in payload and payload["backends"] is not None:
-        raw_backends = payload["backends"]
-        if not isinstance(raw_backends, list):
-            return web.json_response({"error": "backends must be a list"}, status=422)
-        try:
-            backend_configs = [BackendConfig.model_validate(item) for item in raw_backends]
-        except ValidationError as exc:
-            return web.json_response({"error": str(exc)}, status=422)
-        pool.sync_pool(backend_configs)
-        settings.backends = backend_configs
-
-    if "health_check" in payload and payload["health_check"] is not None:
-        try:
-            hc = HealthCheckConfig.model_validate(payload["health_check"])
-        except ValidationError as exc:
-            return web.json_response({"error": str(exc)}, status=422)
-        await health_checker.update_config(hc)
-        settings.health_check = hc
-
-    logger.info(
-        "LB config hot-updated: algorithm=%s backends=%d",
-        balancer.algorithm.value,
-        len(pool.backends),
-    )
-    if health_checker.config.enabled and ("backends" in payload or "health_check" in payload):
-        health_checker.trigger_probe_now()
+        payload = ConfigUpdate.model_validate(await request.json())
+    except (ValidationError, ValueError, TypeError):
+        return web.json_response({"error": "Invalid LB configuration"}, status=422)
+    if payload.release_owner and (payload.backends != [] or payload.owner_project_id is None):
+        return web.json_response(
+            {"error": "Releasing ownership requires owner and empty pool"}, status=422
+        )
+    async with request.app[CONFIG_LOCK_KEY]:
+        owner = request.app[OWNER_KEY].owner_project_id
+        if owner is not None and owner != payload.owner_project_id:
+            return web.json_response({"error": "LB is owned by another project"}, status=409)
+        settings = request.app[SETTINGS_KEY]
+        # Stopping/updating the checker can await; no routing state is changed until it completes.
+        if payload.health_check is not None:
+            await request.app[HEALTH_CHECKER_KEY].update_config(payload.health_check)
+        if payload.algorithm is not None:
+            request.app[BALANCER_KEY].set_algorithm(payload.algorithm)
+            settings.algorithm = payload.algorithm
+        if payload.backends is not None:
+            request.app[POOL_KEY].sync_pool(payload.backends)
+            settings.backends = payload.backends
+        if payload.health_check is not None:
+            settings.health_check = payload.health_check
+        if payload.release_owner:
+            request.app[OWNER_KEY].owner_project_id = None
+        elif payload.owner_project_id is not None:
+            request.app[OWNER_KEY].owner_project_id = payload.owner_project_id
+    request.app[HEALTH_CHECKER_KEY].trigger_probe_now()
     return await lb_status(request)
 
 
@@ -145,17 +151,22 @@ async def update_lb_algorithm(request: web.Request) -> web.Response:
     except Exception:
         return web.json_response({"error": "Invalid JSON body"}, status=400)
 
-    raw_algo = payload.get("algorithm")
-    try:
-        algo = LBAlgorithm(str(raw_algo))
-    except ValueError:
-        return web.json_response({"error": f"Unsupported algorithm: {raw_algo}"}, status=422)
+    async with request.app[CONFIG_LOCK_KEY]:
+        raw_algo = payload.get("algorithm")
+        if request.app[OWNER_KEY].owner_project_id is not None:
+            return web.json_response(
+                {"error": "Use the owning Controller to change configuration"}, status=409
+            )
+        try:
+            algo = LBAlgorithm(str(raw_algo))
+        except ValueError:
+            return web.json_response({"error": f"Unsupported algorithm: {raw_algo}"}, status=422)
 
-    balancer = request.app[BALANCER_KEY]
-    settings = request.app[SETTINGS_KEY]
-    balancer.set_algorithm(algo)
-    settings.algorithm = algo
-    return await lb_status(request)
+        balancer = request.app[BALANCER_KEY]
+        settings = request.app[SETTINGS_KEY]
+        balancer.set_algorithm(algo)
+        settings.algorithm = algo
+        return await lb_status(request)
 
 
 async def set_backend_state(request: web.Request) -> web.Response:
@@ -169,25 +180,30 @@ async def set_backend_state(request: web.Request) -> web.Response:
     except Exception:
         return web.json_response({"error": "Invalid JSON body"}, status=400)
 
-    identifier = str(
-        payload.get("identifier") or request.match_info.get("identifier") or ""
-    ).strip()
-    if not identifier:
-        return web.json_response({"error": "Backend identifier is required"}, status=422)
-    enabled = payload.get("enabled")
-    if not isinstance(enabled, bool):
-        return web.json_response({"error": "enabled boolean is required"}, status=422)
-    force = bool(payload.get("force", False))
+    async with request.app[CONFIG_LOCK_KEY]:
+        identifier = str(
+            payload.get("identifier") or request.match_info.get("identifier") or ""
+        ).strip()
+        if request.app[OWNER_KEY].owner_project_id is not None:
+            return web.json_response(
+                {"error": "Use the owning Controller to change backend state"}, status=409
+            )
+        if not identifier:
+            return web.json_response({"error": "Backend identifier is required"}, status=422)
+        enabled = payload.get("enabled")
+        if not isinstance(enabled, bool):
+            return web.json_response({"error": "enabled boolean is required"}, status=422)
+        force = bool(payload.get("force", False))
 
-    pool = request.app[POOL_KEY]
-    try:
-        backend = pool.set_backend_admin_state(identifier, enabled, force=force)
-    except KeyError as exc:
-        return web.json_response({"error": str(exc)}, status=404)
-    except ValueError as exc:
-        return web.json_response({"error": str(exc)}, status=409)
+        pool = request.app[POOL_KEY]
+        try:
+            backend = pool.set_backend_admin_state(identifier, enabled, force=force)
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
 
-    return web.json_response({"backend": backend.to_dict(), "pool": pool.stats()})
+        return web.json_response({"backend": backend.to_dict(), "pool": pool.stats()})
 
 
 def create_app(settings: LBSettings | None = None) -> web.Application:
@@ -196,6 +212,8 @@ def create_app(settings: LBSettings | None = None) -> web.Application:
         settings = LBSettings()
 
     app = web.Application()
+    app[CONFIG_LOCK_KEY] = asyncio.Lock()
+    app[OWNER_KEY] = ControlState()
 
     pool = BackendPool.from_configs(settings.backends)
     balancer = LoadBalancer(pool=pool, algorithm=settings.algorithm)

@@ -52,6 +52,13 @@ _STALE_HEARTBEAT_SECONDS = 60
 class NodeService:
     """Business logic for Node directory management."""
 
+    async def set_lb_admin_enabled(self, node_id: str, enabled: bool) -> None:
+        node = await self._node_repo.get_by_id(uuid.UUID(node_id))
+        if node is None:
+            raise HTTPException(404, "Node not found")
+        node.lb_admin_enabled = enabled
+        await self._node_repo.save(node)
+
     def __init__(
         self,
         node_repo: NodeRepository,
@@ -92,6 +99,7 @@ class NodeService:
                 "project_id": str(node.project_id),
                 "hostname": node.hostname,
                 "status": node_status.value,
+                "agent_capabilities": node.agent_capabilities or {},
                 "last_seen": ensure_utc(node.last_seen_at).isoformat()
                 if node.last_seen_at
                 else timestamp.isoformat(),
@@ -455,6 +463,8 @@ class NodeService:
             "supported_actions": request.supported_actions,
         }
         saved_settings = existing_caps.get("settings")
+        if request.runtime_status is not None:
+            new_caps["runtime_status"] = request.runtime_status.model_dump(mode="json")
         if isinstance(saved_settings, dict):
             new_caps["settings"] = saved_settings
         hw = self._sanitize_hardware(request.hardware_info) or existing_caps.get("hardware")
@@ -463,7 +473,7 @@ class NodeService:
         node.agent_capabilities = new_caps
         await self._node_repo.save(node)
 
-        if prev_effective != NodeStatus.ONLINE:
+        if prev_effective != NodeStatus.ONLINE or existing_caps != new_caps:
             await self._broadcast_node_status(node, NodeStatus.ONLINE, timestamp=now)
 
         profile = saved_settings.get("active_profile") if isinstance(saved_settings, dict) else None
@@ -672,6 +682,7 @@ class NodeService:
         raw_role = getattr(model, "lb_role", "standalone")
         lb_role: NodeLBRoleType = "lb_backend" if raw_role == "lb_backend" else "standalone"
         return NodeResponse(
+            lb_admin_enabled=getattr(model, "lb_admin_enabled", True) is not False,
             node_id=str(model.id),
             project_id=str(model.project_id),
             hostname=model.hostname,

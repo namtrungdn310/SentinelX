@@ -58,7 +58,8 @@ Chỉ chứa thành phần dùng chung không gắn DB/business logic:
   - `validator.py`: `LocalSafetyValidator` (chặn thao tác lên loopback, Controller IP/DNS, local IPs, `protected_cidrs`, service hệ thống).
   - `journal.py`: SQLite receipt journal cục bộ để idempotent khi Controller retry lệnh.
   - `processor.py`: hàng đợi lệnh giới hạn, điều phối executor theo chế độ.
-  - `executors/`: `nftables.py` (table `inet sentinelx`, owner UUID comment, bounded TTL), `recovery.py` (`RESTART_SERVICE`, `CLEAR_OS_CACHE`, `ADAPTIVE`), `simulated.py` (safe mode mặc định), `noop.py`.
+  - `executors/`: `nftables.py` (table `inet sentinelx`, owner UUID comment, bounded TTL), `simulated.py` (safe mode mặc định), `noop.py`. `recovery.py` là mã thử nghiệm/legacy, không được worker quảng bá hoặc dispatch trong cấu hình systemd hiện tại.
+  - Heartbeat mang `runtime_status` cho resource/capture/executor. ONLINE chỉ là liveness; capture thiếu capability có thể degraded trong khi resource vẫn ready.
 
 ### 2.4 `sentinelx_lb`
 Cấu trúc phẳng (env `SENTINELX_LB_*`):
@@ -67,6 +68,15 @@ Cấu trúc phẳng (env `SENTINELX_LB_*`):
 - `balancer.py`: `round_robin` và `least_in_flight`.
 - `health.py`: vòng lặp active HTTP `/health` check với `failure_threshold` / `success_threshold`.
 - `proxy.py`: reverse proxy giữ headers/status, tracking `in_flight` và error counters.
+- Một instance LB chỉ có một project sở hữu. Desired config và drain lưu PostgreSQL;
+  Controller supervisor đối soát mỗi khoảng 15 giây, độc lập browser. GET status chỉ đọc;
+  ghi cấu hình commit DB trước khi gọi LB, sync thất bại hiển thị pending/unreachable và retry.
+  Runtime từ chối owner khác hoặc ghi trực tiếp ngoài Controller khi đang được sở hữu.
+
+Metric tài nguyên idempotent theo `(node_id, observed_at)`, giữ đầy đủ process metadata
+qua REST. Với retry, `processed_count` là số dòng mới; batch toàn trùng trả 0.
+CPU detector dùng ba mẫu liên tiếp: nếu cadence 5 giây, ba timestamp trải dài 10 giây;
+không mặc định gọi đó là một cửa sổ 15 giây.
 
 ---
 

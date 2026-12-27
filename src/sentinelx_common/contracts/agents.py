@@ -4,6 +4,7 @@ Data models for Agent enrollment and heartbeat.
 
 from datetime import datetime
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import Field
 
@@ -137,6 +138,19 @@ class AgentEnrollResponse(SentinelXBaseModel):
     )
 
 
+RuntimeState = Literal["disabled", "starting", "ready", "degraded"]
+
+
+class AgentRuntimeStatus(SentinelXBaseModel):
+    """Operational readiness is independent of heartbeat liveness."""
+
+    resource: RuntimeState = "starting"
+    network: RuntimeState = "disabled"
+    executor: RuntimeState = "starting"
+    network_error: str | None = Field(default=None, max_length=160)
+    resource_observed_at: datetime | None = None
+
+
 class HeartbeatRequest(SentinelXBaseModel):
     """Heartbeat message sent by Agent to show it is alive."""
 
@@ -163,6 +177,7 @@ class HeartbeatRequest(SentinelXBaseModel):
         description="Time when Agent sent the heartbeat in UTC",
     )
     supported_actions: list[str] = Field(default_factory=list, max_length=16)
+    runtime_status: AgentRuntimeStatus | None = None
     executor_mode: str = Field(default="unknown", max_length=20)
     command_protocol_version: int = Field(default=1, ge=1, le=2)
     hardware_info: dict[str, int] | None = Field(

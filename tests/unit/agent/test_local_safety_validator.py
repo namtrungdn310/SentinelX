@@ -75,7 +75,7 @@ def test_validator_accepts_host_level_action_without_ip(validator: LocalSafetyVa
     assert reason is None
 
 
-def test_validator_accepts_valid_restart_service(validator: LocalSafetyValidator) -> None:
+def test_validator_rejects_unavailable_restart_service(validator: LocalSafetyValidator) -> None:
     cmd = AgentCommandContract(
         id=str(uuid.uuid4()),
         action_type=PolicyActionType.RESTART_SERVICE.value,
@@ -84,8 +84,8 @@ def test_validator_accepts_valid_restart_service(validator: LocalSafetyValidator
         created_at=datetime.now(UTC),
     )
     is_valid, reason = validator.validate(cmd, controller_url="http://192.168.1.100:8000")
-    assert is_valid
-    assert reason is None
+    assert not is_valid
+    assert "not supported" in str(reason)
 
 
 def test_validator_rejects_protected_service_restart(validator: LocalSafetyValidator) -> None:
@@ -98,10 +98,10 @@ def test_validator_rejects_protected_service_restart(validator: LocalSafetyValid
     )
     is_valid, reason = validator.validate(cmd, controller_url="http://192.168.1.100:8000")
     assert not is_valid
-    assert "protected system service" in str(reason).lower()
+    assert "not supported" in str(reason).lower()
 
 
-def test_validator_accepts_clear_os_cache(validator: LocalSafetyValidator) -> None:
+def test_validator_rejects_unavailable_clear_os_cache(validator: LocalSafetyValidator) -> None:
     cmd = AgentCommandContract(
         id=str(uuid.uuid4()),
         action_type=PolicyActionType.CLEAR_OS_CACHE.value,
@@ -110,5 +110,5 @@ def test_validator_accepts_clear_os_cache(validator: LocalSafetyValidator) -> No
         created_at=datetime.now(UTC),
     )
     is_valid, reason = validator.validate(cmd, controller_url="http://192.168.1.100:8000")
-    assert is_valid
-    assert reason is None
+    assert not is_valid
+    assert "not supported" in str(reason)

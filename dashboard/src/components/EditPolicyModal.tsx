@@ -11,29 +11,13 @@ interface Props {
   onPolicyUpdated: (updated: DefensePolicy) => void;
 }
 
-const MEMORY_ACTION_OPTIONS = new Set(["ADAPTIVE", "CLEAR_OS_CACHE", "RESTART_SERVICE"]);
-const RESOURCE_ACTION_OPTIONS = new Set(["ALERT_ONLY", "RESTART_SERVICE"]);
-
 function isNetworkEventType(eventType: string): boolean {
-  return (
-    eventType.includes("flood") ||
-    eventType.includes("scan") ||
-    eventType.includes("traffic")
-  );
-}
-
-function isMemoryEventType(eventType: string): boolean {
-  return eventType.includes("memory");
+  return /flood|scan|traffic/.test(eventType);
 }
 
 function resolveInitialAction(policy: DefensePolicy): string {
-  if (isNetworkEventType(policy.event_type)) {
-    return "BLOCK_IP_NFTABLES";
-  }
-  if (isMemoryEventType(policy.event_type)) {
-    return MEMORY_ACTION_OPTIONS.has(policy.action_type) ? policy.action_type : "ADAPTIVE";
-  }
-  return RESOURCE_ACTION_OPTIONS.has(policy.action_type) ? policy.action_type : "ALERT_ONLY";
+  return isNetworkEventType(policy.event_type) && policy.action_type === "BLOCK_IP_NFTABLES"
+    ? "BLOCK_IP_NFTABLES" : "ALERT_ONLY";
 }
 
 export function EditPolicyModal({
@@ -64,14 +48,8 @@ function EditPolicyModalForm({
   onPolicyUpdated: (updated: DefensePolicy) => void;
 }) {
   const id = useId();
-  const isMemoryPolicy = isMemoryEventType(policy.event_type);
-  const isResourceOtherPolicy = !isNetworkEventType(policy.event_type) && !isMemoryPolicy;
-  const hasMultipleActions = isMemoryPolicy || isResourceOtherPolicy;
-
+  const networkPolicy = isNetworkEventType(policy.event_type);
   const [actionType, setActionType] = useState(() => resolveInitialAction(policy));
-  const [serviceName, setServiceName] = useState(
-    String(policy.target_params?.service_name ?? policy.target_params?.target ?? ""),
-  );
   const [cooldownSeconds, setCooldownSeconds] = useState(policy.cooldown_seconds);
   const [blockDurationMinutes, setBlockDurationMinutes] = useState(() => {
     const rawMins = Math.floor(policy.block_duration_seconds / 60);
@@ -99,16 +77,8 @@ function EditPolicyModalForm({
     const nextTargetParams: Record<string, unknown> = {
       ...(policy.target_params ?? {}),
     };
-    if (actionType === "RESTART_SERVICE") {
-      if (serviceName.trim()) {
-        nextTargetParams.service_name = serviceName.trim();
-      } else {
-        delete nextTargetParams.service_name;
-      }
-    } else {
-      delete nextTargetParams.service_name;
-      delete nextTargetParams.target;
-    }
+    delete nextTargetParams.service_name;
+    delete nextTargetParams.target;
 
     const updatePayload = {
       name: policy.name,
@@ -165,60 +135,18 @@ function EditPolicyModalForm({
             </div>
           </div>
 
-          {hasMultipleActions && (
-            <div className="form-group">
-              <label htmlFor={`${id}-action`}>Hành động</label>
-              <select
-                id={`${id}-action`}
-                value={actionType}
-                onChange={(e) => setActionType(e.target.value)}
-                disabled={loading}
-              >
-                {isMemoryPolicy ? (
-                  <>
-                    <option value="ADAPTIVE">Tự động thích ứng</option>
-                    <option value="CLEAR_OS_CACHE">Giải phóng bộ nhớ đệm hệ điều hành</option>
-                    <option value="RESTART_SERVICE">Khởi động lại dịch vụ</option>
-                  </>
-                ) : (
-                  <>
-                    <option value="ALERT_ONLY">Chỉ ghi nhận cảnh báo</option>
-                    <option value="RESTART_SERVICE">Khởi động lại dịch vụ</option>
-                  </>
-                )}
-              </select>
-              <small className="field-hint">
-                {actionType === "ADAPTIVE" &&
-                  "Hệ thống tự kiểm tra: nếu có dịch vụ ứng dụng chiếm >= 40% lượng RAM đang sử dụng sẽ tự động khởi động lại dịch vụ đó; ngược lại (tải phân tán, dịch vụ lõi hoặc bộ nhớ đệm) sẽ giải phóng bộ nhớ đệm an toàn."}
-                {actionType === "CLEAR_OS_CACHE" &&
-                  "Chạy sync và giải phóng bộ nhớ đệm hệ điều hành (Page Cache, dentries, inodes) mà không làm gián đoạn dịch vụ."}
-                {actionType === "ALERT_ONLY" &&
-                  "Chỉ ghi nhận cảnh báo và mở sự cố trên Dashboard mà không tự động can thiệp máy chủ."}
-                {actionType === "RESTART_SERVICE" &&
-                  "Khởi động lại dịch vụ chiếm >= 40% tài nguyên quá tải qua systemd (hoặc dịch vụ dự phòng bên dưới); từ chối tự restart dịch vụ lõi hệ thống."}
-              </small>
-            </div>
-          )}
-
-          {actionType === "RESTART_SERVICE" && (
-            <div className="form-group">
-              <label htmlFor={`${id}-service`}>Tên dịch vụ dự phòng (tùy chọn)</label>
-              <input
-                id={`${id}-service`}
-                type="text"
-                className="font-mono"
-                value={serviceName}
-                onChange={(e) => setServiceName(e.target.value)}
-                placeholder="Để trống để tự xác định dịch vụ tương ứng (vd: nginx)"
-                disabled={loading}
-              />
-              {!isMemoryPolicy && (
-                <small className="field-hint">
-                  Ưu tiên dịch vụ chiếm &gt;= 40% tải CPU đang quá tải; nếu tải phân tán hoặc là dịch vụ lõi sẽ tự động từ chối restart.
-                </small>
-              )}
-            </div>
-          )}
+          <div className="form-group">
+            <label htmlFor={`${id}-action`}>Hành động</label>
+            <select id={`${id}-action`} value={actionType} onChange={(e) => setActionType(e.target.value)} disabled={loading}>
+              <option value="ALERT_ONLY">Chỉ ghi nhận cảnh báo</option>
+              {networkPolicy && <option value="BLOCK_IP_NFTABLES">Chặn IP bằng nftables</option>}
+            </select>
+            <small className="field-hint">
+              {networkPolicy
+                ? "Lệnh chặn đi qua kiểm tra an toàn của Controller và Agent."
+                : "Tài nguyên chỉ cảnh báo. Restart dịch vụ và xóa cache chưa được hỗ trợ trong cấu hình quyền service hiện tại."}
+            </small>
+          </div>
 
           {needsBlockDuration && (
             <div className="form-group">

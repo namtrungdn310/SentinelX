@@ -32,6 +32,7 @@ async def run_network(
     stop: asyncio.Event,
     *,
     window_timing_getter: Callable[[], tuple[int, int]] | None = None,
+    status_callback: Callable[[str, str | None], None] | None = None,
 ) -> None:
     pending: deque[NetworkWindow] = deque(maxlen=16)
     sequence = 1
@@ -66,6 +67,8 @@ async def run_network(
                 step_seconds,
             )
             retry = settings.retry_initial_delay_seconds
+            if status_callback:
+                status_callback("ready", None)
             while not stop.is_set():
                 await wait_stop(stop, step_seconds)
                 if stop.is_set():
@@ -127,6 +130,8 @@ async def run_network(
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            if status_callback:
+                status_callback("degraded", type(error).__name__)
             logger.warning(
                 "Network capture unavailable (%s); resource monitoring continues",
                 type(error).__name__,

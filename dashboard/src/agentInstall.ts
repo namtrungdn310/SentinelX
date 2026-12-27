@@ -53,7 +53,8 @@ export function buildLinuxBundleCommand(params: {
   const opts = params.options;
   const iface = sanitizeLinuxInterface(opts?.networkInterface);
 
-  const lines: string[] = [];
+  // A failed download/checksum/install aborts the whole pasted block.
+  const lines: string[] = ["(", "set -eu"];
   if (
     params.bundleInfo?.available &&
     params.bundleInfo.filename &&
@@ -98,6 +99,7 @@ export function buildLinuxBundleCommand(params: {
     ...installFlags,
     enrollLine,
     "sudo python3 manage.py restart",
+    ")",
   );
   return lines.join("\n");
 }
