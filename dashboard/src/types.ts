@@ -16,6 +16,13 @@ export interface ProjectLBConfig {
   success_threshold: number;
 }
 
+export interface ProjectUpdate {
+  name?: string;
+  description?: string | null;
+  load_balancer?: ProjectLBConfig;
+  expected_load_balancer?: ProjectLBConfig;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -28,15 +35,19 @@ export interface Node {
   id: string;
   project_id: string;
   hostname: string;
+  display_name?: string | null;
   ip_address: string;
   status: NodeStatus;
   os_info?: string | null;
   last_seen: string | null;
   created_at: string;
   lb_role?: NodeLBRoleType;
+  lb_backend_ip?: string | null;
   lb_backend_port?: number;
   lb_health_path?: string | null;
   agent_capabilities?: Record<string, unknown>;
+  // Last historical reading seen while disconnected, in Agent clock time.
+  offlineSampleAt?: number;
   // Dynamic fields populated from telemetry
   latestCpu?: number;
   latestMemory?: number;
@@ -50,6 +61,7 @@ export interface Node {
 }
 
 export interface MetricSample {
+  service_memory?: { unit: string; current_bytes: number; high_bytes: number } | null;
   observed_at: string;
   cpu_percent: number;
   memory_percent: number;
@@ -96,7 +108,17 @@ export interface DetectionEvent {
 export type IncidentStatus = 'DETECTED' | 'MITIGATING' | 'RESOLVED' | 'FALSE_POSITIVE';
 export type IncidentDefenseStatus = 'DELIVERY_FAILED' | 'EXECUTION_FAILED';
 
+export interface IncidentDecision {
+  event_id: string;
+  created_at: string;
+  status: string;
+  action_type?: string | null;
+  automatic: boolean;
+  reason: string;
+}
+
 export interface Incident {
+  latest_decision?: IncidentDecision | null;
   id: string;
   project_id: string;
   node_id?: string | null;
@@ -114,6 +136,7 @@ export interface Incident {
 }
 
 export interface IncidentDetail extends Incident {
+  decisions?: IncidentDecision[];
   events: DetectionEvent[];
 }
 
@@ -136,7 +159,9 @@ export interface DefenseAction {
   action_type: string;
   target_ip: string | null;
   command_payload: Record<string, unknown>;
+  execution_metadata?: Record<string, unknown> | null;
   status: DefenseActionStatus;
+  expires_at?: string | null;
   agent_ack_at: string | null;
   error_message: string | null;
   created_at: string;
@@ -172,10 +197,8 @@ export type PresetProfileType = "balanced" | "high_sensitivity" | "resource_savi
 export interface TelemetryDetectionPreset {
   name: string;
   telemetry_interval_seconds: number;
-  cpu_overload_window_seconds: number;
   network_window_seconds: number;
   network_step_seconds: number;
-  agent_cpu_impact: string;
 }
 
 export interface ProjectSettings {
@@ -234,6 +257,7 @@ export interface ProjectLBStatus {
 }
 
 export interface AgentBundleInfo {
+  controller_url?: string | null;
   available: boolean;
   release: string | null;
   filename: string | null;
@@ -241,5 +265,3 @@ export interface AgentBundleInfo {
   size_bytes: number | null;
   download_path: string;
 }
-
-

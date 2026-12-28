@@ -98,6 +98,7 @@ async def test_enroll_agent_success(
     node_id = uuid.uuid4()
     node = NodeModel(
         id=node_id,
+        status="unenrolled",
         project_id=uuid.uuid4(),
         hostname="srv-01",
         ip_address="192.168.1.10",

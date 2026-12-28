@@ -16,6 +16,7 @@ RestartSec=3
 KillMode=control-group
 TimeoutStopSec=10
 TasksMax=64
+MemoryHigh=208M
 MemoryMax=768M
 NoNewPrivileges=yes
 CapabilityBoundingSet=

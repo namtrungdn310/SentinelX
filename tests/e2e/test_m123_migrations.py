@@ -25,6 +25,10 @@ pytestmark = pytest.mark.skipif(not URL, reason="Requires isolated PostgreSQL mi
         "0009_m8_recovery_actions",
         "0010_core_reliability",
         "0011_lb_control_plane",
+        "0012_level2_readiness",
+        "0013_project_activity",
+        "0014_node_display_name",
+        "0015_agent_discovery",
     ],
 )
 async def test_upgrade_from_empty_or_existing_head_preserves_data(previous: str | None) -> None:
@@ -72,6 +76,16 @@ async def test_upgrade_from_empty_or_existing_head_preserves_data(previous: str 
                     ),
                     {"id": node},
                 )
+                if previous == "0012_level2_readiness":
+                    await connection.execute(
+                        text(
+                            "INSERT INTO incidents "
+                            "(id,project_id,node_id,title,status,severity,started_at,resolved_at) "
+                            "VALUES (:id,:project,:node,'CPU','RESOLVED','HIGH',"
+                            "now()-interval '1 minute',now())"
+                        ),
+                        {"id": uuid4(), "node": node, "project": project},
+                    )
                 if previous == "0011_lb_control_plane":
                     # Same transaction timestamp as the first row: legacy duplicate retry.
                     await connection.execute(
@@ -130,7 +144,20 @@ async def test_upgrade_from_empty_or_existing_head_preserves_data(previous: str 
         async with target.connect() as connection:
             assert (
                 await connection.execute(text("SELECT version_num FROM alembic_version"))
-            ).scalars().all() == ["0012_level2_readiness"]
+            ).scalars().all() == ["0016_firewall_history"]
+            await connection.execute(text("SELECT history_removed_at FROM defense_actions LIMIT 1"))
+            if previous:
+                assert (
+                    await connection.execute(
+                        text("SELECT hostname, ip_address, display_name FROM nodes")
+                    )
+                ).one() == ("host", "192.0.2.1", None)
+            if previous == "0012_level2_readiness":
+                assert (
+                    await connection.execute(
+                        text("SELECT event FROM project_activity ORDER BY occurred_at DESC")
+                    )
+                ).scalars().all() == ["incident_update", "incident_alert"]
             for table in ("telemetry_network_windows", "detection_events", "detection_node_state"):
                 assert (
                     await connection.execute(text("SELECT to_regclass(:table)"), {"table": table})

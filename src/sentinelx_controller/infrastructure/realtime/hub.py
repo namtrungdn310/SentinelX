@@ -86,6 +86,12 @@ class RealtimeHub:
             async with self._lock:
                 for ws in failed_sockets:
                     self._connections.discard(ws)
+            # A pruned socket may still answer pings, leaving a dashboard silently stale.
+            await asyncio.gather(
+                *(asyncio.wait_for(ws.close(code=1013), self._send_timeout_seconds)
+                  for ws in failed_sockets),
+                return_exceptions=True,
+            )
             logger.info("Pruned %d dead WebSocket connections.", len(failed_sockets))
 
         return success_count

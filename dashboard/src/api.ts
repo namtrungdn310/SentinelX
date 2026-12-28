@@ -6,7 +6,6 @@ import type {
   AgentBundleInfo,
   DefenseAction,
   DefensePolicy,
-  DetectionEvent,
   IPWhitelist,
   Incident,
   IncidentDetail,
@@ -18,6 +17,7 @@ import type {
   Project,
   ProjectLBConfig,
   ProjectLBStatus,
+  ProjectUpdate,
   ProjectSettings,
   RealtimeMessage,
 } from "./types";
@@ -52,19 +52,32 @@ async function extractApiError(res: Response, fallback: string): Promise<string>
   return `${fallback}: ${detail}`;
 }
 
-export async function fetchDetectionEvents(): Promise<RealtimeMessage[]> {
-  const response = await fetch(`${API_BASE}/detection-events?limit=50`, {
+export async function fetchProjectActivity(projectId: string): Promise<RealtimeMessage[]> {
+  const response = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}/activity?limit=50`, {
     signal: AbortSignal.timeout(10000),
+    cache: "no-store",
   });
-  if (!response.ok) {
-    throw new Error(await extractApiError(response, "Không tải được lịch sử cảnh báo"));
+  if (!response.ok) throw new Error("Không tải được lịch sử hoạt động");
+  return response.json();
+}
+
+export type JournalCursor = { at: string; key: string };
+export type JournalPage = { items: RealtimeMessage[]; next_cursor: JournalCursor | null };
+
+export async function fetchJournal(project: string, nodeId: string, since: string,
+  cursor: JournalCursor | null, signal: AbortSignal): Promise<JournalPage> {
+  const params = new URLSearchParams({ limit: "50" });
+  if (since) params.set("since", since);
+  if (nodeId) params.set("node_id", nodeId);
+  if (cursor) {
+    params.set("before", cursor.at);
+    params.set("before_id", cursor.key);
   }
-  const data: { items: DetectionEvent[] } = await response.json();
-  return data.items.map((item) => ({
-    event: "detection_alert",
-    timestamp: item.detected_at,
-    data: { ...item },
-  }));
+  const response = await fetch(`${API_BASE}/projects/${encodeURIComponent(project)}/journal?${params}`, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]), cache: "no-store",
+  });
+  if (!response.ok) throw new Error("Không tải được lịch sử sự kiện.");
+  return response.json();
 }
 
 export function defaultProjectLBConfig(): ProjectLBConfig {
@@ -108,7 +121,9 @@ function normalizeNode(data: Record<string, unknown>): Node {
     id: String(data.node_id ?? data.id),
     project_id: String(data.project_id ?? ""),
     hostname: String(data.hostname ?? ""),
+    display_name: typeof data.display_name === "string" ? data.display_name : null,
     ip_address: String(data.ip_address ?? ""),
+    lb_backend_ip: typeof data.lb_backend_ip === "string" ? data.lb_backend_ip : null,
     status,
     os_info: (data.os_info as string | null | undefined) ?? null,
     last_seen: (data.last_seen ?? data.last_seen_at ?? null) as string | null,
@@ -162,10 +177,11 @@ export async function createProject(
 
 export async function updateProject(
   projectId: string,
-  payload: { name?: string; description?: string | null; load_balancer?: ProjectLBConfig },
+  payload: ProjectUpdate,
 ): Promise<Project> {
   const res = await fetch(`${API_BASE}/projects/${projectId}`, {
     method: "PATCH",
+    signal: AbortSignal.timeout(15000),
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -181,6 +197,17 @@ export async function fetchNodes(projectId?: string): Promise<Node[]> {
   if (!res.ok) throw new Error(await extractApiError(res, "Lỗi tải máy chủ"));
   const data = await res.json();
   return data.map((n: Record<string, unknown>) => normalizeNode(n));
+}
+
+export async function provisionNode(projectId: string, displayName: string) {
+  const res = await fetch(API_BASE + "/nodes/provision", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ project_id: projectId, display_name: displayName.trim() || null }),
+  });
+  if (!res.ok) throw new Error(await extractApiError(res, "Không tạo được lệnh cài đặt"));
+  const data = await res.json();
+  return { node: normalizeNode(data.node), token: String(data.enrollment_token), expiresAt: String(data.expires_at) };
 }
 
 export async function createNode(
@@ -206,9 +233,9 @@ export async function createNode(
 export async function updateNode(
   nodeId: string,
   payload: {
-    hostname?: string;
-    ip_address?: string;
+    display_name?: string | null;
     lb_role?: NodeLBRoleType;
+    lb_backend_ip?: string;
     lb_backend_port?: number;
     lb_health_path?: string | null;
   },
@@ -261,12 +288,33 @@ export async function fetchNodeMetrics(
 // Incidents API (M5)
 // ----------------------------------------------------
 
+async function fetchSecurityPages<T extends { id: string }>(
+  path: string, query: URLSearchParams, error: string, allPages = false,
+): Promise<T[]> {
+  const items = new Map<string, T>();
+  let offset = 0;
+  let total = Infinity;
+  while (offset < total) {
+    if (offset) query.set("offset", String(offset));
+    const res = await fetch(`${API_BASE}/${path}?${query}`, { signal: AbortSignal.timeout(10000) });
+    if (!res.ok) throw new Error(await extractApiError(res, error));
+    const page: { items: T[]; total: number } = await res.json();
+    if (!page.items?.length) break;
+    for (const item of page.items) items.set(item.id, item);
+    if (!allPages) break;
+    total = Math.min(total, page.total);
+    offset += page.items.length;
+  }
+  return [...items.values()];
+}
+
 export async function fetchIncidents(params?: {
   projectId?: string;
   nodeId?: string;
   status?: string;
   severity?: string;
   limit?: number;
+  allPages?: boolean;
 }): Promise<Incident[]> {
   const query = new URLSearchParams();
   if (params?.projectId) query.set("project_id", params.projectId);
@@ -275,12 +323,7 @@ export async function fetchIncidents(params?: {
   if (params?.severity && params.severity !== "all") query.set("severity", params.severity);
   query.set("limit", String(params?.limit ?? 50));
 
-  const res = await fetch(`${API_BASE}/incidents?${query.toString()}`, {
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!res.ok) throw new Error(await extractApiError(res, "Lỗi tải danh sách sự cố"));
-  const data = await res.json();
-  return data.items || [];
+  return fetchSecurityPages("incidents", query, "Lỗi tải danh sách sự cố", params?.allPages);
 }
 
 export async function fetchIncidentDetail(incidentId: string): Promise<IncidentDetail> {
@@ -304,11 +347,17 @@ export async function updateIncident(
   return res.json();
 }
 
-export async function deleteIncident(incidentId: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/incidents/${incidentId}`, {
-    method: "DELETE",
+export async function removeHistory(
+  kind: "incidents" | "defense", projectId: string, ids: string[],
+): Promise<void> {
+  const path = kind === "incidents" ? "incidents/resolved/delete" : "defense/history/delete";
+  const res = await fetch(`${API_BASE}/${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ project_id: projectId, ids }),
+    signal: AbortSignal.timeout(15000),
   });
-  if (!res.ok) throw new Error(await extractApiError(res, "Lỗi xóa sự cố"));
+  if (!res.ok) throw new Error(await extractApiError(res, "Không thể xóa"));
 }
 
 // ----------------------------------------------------
@@ -317,24 +366,22 @@ export async function deleteIncident(incidentId: string): Promise<void> {
 
 export async function fetchDefenseActions(params?: {
   projectId?: string;
+  firewallHistory?: boolean;
   nodeId?: string;
   incidentId?: string;
   status?: string;
   limit?: number;
+  allPages?: boolean;
 }): Promise<DefenseAction[]> {
   const query = new URLSearchParams();
   if (params?.projectId) query.set("project_id", params.projectId);
   if (params?.nodeId) query.set("node_id", params.nodeId);
+  if (params?.firewallHistory) query.set("firewall_history", "true");
   if (params?.incidentId) query.set("incident_id", params.incidentId);
   if (params?.status && params.status !== "all") query.set("status", params.status);
   query.set("limit", String(params?.limit ?? 50));
 
-  const res = await fetch(`${API_BASE}/defense/actions?${query.toString()}`, {
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!res.ok) throw new Error(await extractApiError(res, "Lỗi tải danh sách lệnh phòng thủ"));
-  const data = await res.json();
-  return data.items || [];
+  return fetchSecurityPages("defense/actions", query, "Lỗi tải danh sách lệnh phòng thủ", params?.allPages);
 }
 
 export async function createManualDefenseAction(payload: {
@@ -441,6 +488,12 @@ export async function updatePolicy(
   return normalizePolicyResponse(await res.json());
 }
 
+export async function fetchProtections(projectId: string): Promise<Record<string,string[]>> {
+  const response = await fetch(`${API_BASE}/defense/protections/${projectId}`, { signal: AbortSignal.timeout(10000) });
+  if (!response.ok) throw new Error("Không tải được địa chỉ hệ thống bảo vệ");
+  return response.json();
+}
+
 export async function fetchWhitelist(projectId: string): Promise<IPWhitelist[]> {
   const res = await fetch(`${API_BASE}/projects/${projectId}/ip-whitelist`, {
     signal: AbortSignal.timeout(10000),
@@ -526,9 +579,14 @@ export async function updateNodeSettings(
 // Load Balancer API
 // ----------------------------------------------------
 
-export async function fetchProjectLBStatus(projectId: string): Promise<ProjectLBStatus> {
+export function openLBTraffic(projectId: string) {
+  return new EventSource(`${API_BASE}/projects/${encodeURIComponent(projectId)}/load-balancer/traffic`);
+}
+
+export async function fetchProjectLBStatus(projectId: string, signal?: AbortSignal): Promise<ProjectLBStatus> {
+  const timeout = AbortSignal.timeout(10000);
   const res = await fetch(`${API_BASE}/projects/${projectId}/load-balancer`, {
-    signal: AbortSignal.timeout(10000),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (!res.ok) throw new Error(await extractApiError(res, "Lỗi tải trạng thái Load Balancer"));
   return res.json();
@@ -545,11 +603,18 @@ export async function setProjectLBBackendState(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(15000),
       body: JSON.stringify({ enabled, force }),
     },
   );
   if (!res.ok) {
-    throw new Error(await extractApiError(res, "Lỗi cập nhật trạng thái backend"));
+    const message = await extractApiError(res, "Lỗi cập nhật trạng thái backend");
+    if (res.status === 409) {
+      throw new Error(message.includes("last healthy")
+        ? "Không thể tạm rút máy cuối cùng đang nhận tải."
+        : "Trạng thái LB đã thay đổi hoặc chưa đồng bộ. Vui lòng kiểm tra lại.");
+    }
+    throw new Error(message);
   }
   return res.json();
 }

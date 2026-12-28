@@ -42,7 +42,7 @@ def get_defense_core(
     return DefenseService(
         DefenseRepository(session),
         hub,
-        CommittedPublisher(background_tasks, hub),
+        CommittedPublisher(background_tasks, hub, session),
         incident_service=incidents,
         node_service=nodes,
         policy_service=policy,

@@ -4,7 +4,7 @@ import uuid
 from collections.abc import Sequence
 from datetime import datetime
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinelx_common.contracts.agents import EnrollmentStatus
@@ -23,11 +23,22 @@ class NodeRepository:
         """Acquire advisory transaction lock on PostgreSQL for consistent per-node ordering."""
         await lock_node_transaction(self._session, node_id)
 
+    async def backend_exists(self, node: NodeModel, target: str) -> bool:
+        await lock_node_transaction(self._session, node.project_id)
+        stmt = select(NodeModel.id).where(
+            NodeModel.project_id == node.project_id,
+            NodeModel.id != node.id,
+            NodeModel.lb_role == "lb_backend",
+            NodeModel.lb_backend_port == node.lb_backend_port,
+            func.coalesce(NodeModel.lb_backend_ip, NodeModel.ip_address) == target,
+        ).limit(1)
+        return await self._session.scalar(stmt) is not None
+
     async def create(
         self,
         project_id: uuid.UUID,
         hostname: str,
-        ip_address: str,
+        ip_address: str | None,
         os_info: str | None = None,
         node_id: uuid.UUID | None = None,
         lb_role: str = "standalone",
@@ -39,7 +50,7 @@ class NodeRepository:
             id=node_id or uuid.uuid4(),
             project_id=project_id,
             hostname=hostname.strip(),
-            ip_address=ip_address.strip(),
+            ip_address=ip_address.strip() if ip_address else None,
             os_info=os_info.strip() if os_info else None,
             lb_role=lb_role,
             lb_backend_port=lb_backend_port,
@@ -181,6 +192,12 @@ class AgentEnrollmentRepository:
         )
         result = await self._session.execute(stmt)
         return result.scalars().all()
+
+    async def revoke_pending(self, node_id: uuid.UUID) -> None:
+        for record in await self.list_by_node(node_id):
+            if record.status == EnrollmentStatus.PENDING.value:
+                record.status = EnrollmentStatus.REVOKED.value
+        await self._session.flush()
 
     async def mark_approved(
         self,

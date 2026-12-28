@@ -62,7 +62,7 @@ def get_telemetry_service(
         detection_service=detection_service,
         incident_service=incident_service,
         policy_service=policy_service,
-        publisher=CommittedPublisher(background_tasks, realtime_hub),
+        publisher=CommittedPublisher(background_tasks, realtime_hub, session),
         defense_service=defense_service,
         project_service=project_service,
         controller_ip=controller_ip,

@@ -15,6 +15,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sentinelx_common.config.yaml_loader import load_yaml_config
 
 
+def describe_os() -> str:
+    try:
+        name = platform.freedesktop_os_release().get("PRETTY_NAME") or platform.system()
+    except OSError:
+        name = platform.system()
+    return f"{name} · {platform.release()} ({platform.machine()})"[:255]
+
+
 class AgentSettings(BaseSettings):
     """Runtime configuration for SentinelX Agent daemon."""
 
@@ -47,6 +55,7 @@ class AgentSettings(BaseSettings):
         default="simulated",
         description="Type of defense executor to run locally ('simulated', 'noop', or 'nftables')",
     )
+    workload_recovery: bool = False
     nftables_table_name: str = Field(
         default="sentinelx",
         pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,31}$",
@@ -90,7 +99,7 @@ class AgentSettings(BaseSettings):
         description="Agent daemon software version",
     )
     os_info: str = Field(
-        default_factory=lambda: f"{platform.system()} {platform.release()} ({platform.machine()})",
+        default_factory=describe_os,
         description="Operating system description",
     )
     timeout_seconds: float = Field(

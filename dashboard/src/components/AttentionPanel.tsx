@@ -1,3 +1,4 @@
+import { nodeLabel, CPU_WARNING, RAM_WARNING } from "../presentation";
 import { ChevronRight, CheckCircle2, ListChecks } from "lucide-react";
 import type { Node } from "../types";
 import {
@@ -16,17 +17,17 @@ export function AttentionPanel({ nodes, onOpenDetail }: Props) {
   const priority = { crit: 0, warn: 1, unenrolled: 2, unknown: 3, ok: 4 };
   const attention = nodes
     .filter((node) => ["crit", "warn", "unenrolled"].includes(nodeHealth(node)))
-    .sort((a, b) => priority[nodeHealth(a)] - priority[nodeHealth(b)] || a.hostname.localeCompare(b.hostname));
+    .sort((a, b) => priority[nodeHealth(a)] - priority[nodeHealth(b)] || nodeLabel(a).localeCompare(nodeLabel(b)));
   const reason = (node: Node) => {
     if (node.status === "offline") return "Agent mất kết nối";
     if (node.status === "unenrolled") return "Chưa hoàn tất đăng ký Agent";
     const hw = getNodeHardware(node);
     const metrics = [
-      (node.latestCpu ?? 0) > 75
-        ? `CPU ${node.latestCpu!.toFixed(1)}%${hw.cpuCores !== undefined ? ` (${formatCpuUsage(node.latestCpu, hw.cpuCores)})` : ""} > 75%`
+      (node.latestCpu ?? 0) >= CPU_WARNING
+        ? `CPU ${node.latestCpu!.toFixed(1)}%${hw.cpuCores !== undefined ? ` (${formatCpuUsage(node.latestCpu, hw.cpuCores)})` : ""} ≥ ${CPU_WARNING}%`
         : "",
-      (node.latestMemory ?? 0) > 85
-        ? `RAM ${node.latestMemory!.toFixed(1)}%${hw.totalMemoryBytes !== undefined ? ` (${formatMemoryUsage(node.latestMemory, hw.totalMemoryBytes)})` : ""} > 85%`
+      (node.latestMemory ?? 0) >= RAM_WARNING
+        ? `RAM ${node.latestMemory!.toFixed(1)}%${hw.totalMemoryBytes !== undefined ? ` (${formatMemoryUsage(node.latestMemory, hw.totalMemoryBytes)})` : ""} ≥ ${RAM_WARNING}%`
         : "",
     ].filter(Boolean);
     return metrics.join(" · ") || "Cảnh báo hiệu năng máy chủ";
@@ -54,7 +55,7 @@ export function AttentionPanel({ nodes, onOpenDetail }: Props) {
             >
               <span className={`health-dot ${nodeHealth(node)}`} />
               <span className="attention-content">
-                <strong>{node.hostname}</strong>
+                <strong>{nodeLabel(node)}</strong>
                 <small>{node.ip_address}</small>
               </span>
               <span className="attention-reason">

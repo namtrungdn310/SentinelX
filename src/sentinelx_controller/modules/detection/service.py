@@ -105,6 +105,8 @@ class DetectionService:
                     value = MetricSample.model_validate(sample)
                     if value.cpu_percent >= 80 or value.memory_percent >= 85:
                         return False
+                    if value.service_memory and value.service_memory.percent >= 85:
+                        return False
                     if value.disk_percent is not None and value.disk_percent >= 85:
                         return False
         return True
@@ -186,6 +188,32 @@ class DetectionService:
                 )
 
         return events
+
+    async def journal_page(
+        self,
+        node_ids: list[uuid.UUID],
+        limit: int,
+        since: datetime | None,
+        before: tuple[datetime, uuid.UUID] | None,
+    ) -> list[RealtimeMessage]:
+        records = await self._repo.journal_page(node_ids, limit, since, before)
+        return [
+            RealtimeMessage(
+                event=RealtimeEventType.DETECTION_ALERT.value,
+                timestamp=ensure_utc(row.detected_at),
+                data={
+                    "id": str(row.id),
+                    "record_id": str(row.id),
+                    "node_id": str(row.node_id),
+                    "severity": row.severity,
+                    "incident_id": str(row.incident_id) if row.incident_id else None,
+                    "attacker_ip": row.attacker_ip,
+                    "detector_name": row.detector_name,
+                    "details": row.details,
+                },
+            )
+            for row in records
+        ]
 
     async def list_events(
         self,

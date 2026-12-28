@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { staleMs } from "../overview";
 import { mergeSamples, timeTicks } from "../telemetry";
-import { formatCpuUsage, formatMemoryUsage, formatPercent, getNodeHardware, validMetric } from "../presentation";
+import { nodeLabel, formatCpuUsage, formatMemoryUsage, formatPercent, getNodeHardware, validMetric } from "../presentation";
 import { Activity, Server } from "lucide-react";
 import type { MetricSample, Node } from "../types";
 
@@ -25,7 +26,6 @@ export function TelemetryChart({
   error,
   onRetry,
 }: Props) {
-  const containerRef = useRef<HTMLElement>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
   const tooltipRef = useRef<HTMLDivElement>(null);
   const [tooltipWidth, setTooltipWidth] = useState(260);
@@ -33,8 +33,9 @@ export function TelemetryChart({
   const [height, setHeight] = useState(260);
   const data = mergeSamples([], samples);
   const count = data.length;
+  const showCanvas = Boolean(selectedNode && !isLoading && !error && count);
   useEffect(() => {
-    const element = canvasRef.current ?? containerRef.current;
+    const element = canvasRef.current;
     if (!element) return;
     const observer = new ResizeObserver(([entry]) => {
       setWidth(Math.max(240, Math.round(entry.contentRect.width)));
@@ -44,7 +45,7 @@ export function TelemetryChart({
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, [count]);
+  }, [showCanvas]);
   const [showCpu, setShowCpu] = useState(true);
   const [showMem, setShowMem] = useState(true);
   const [activeTime, setActiveTime] = useState<string | null>(null);
@@ -62,15 +63,28 @@ export function TelemetryChart({
       graphWidth;
   const y = (value: number) =>
     pad.top + (1 - Math.max(0, Math.min(100, value)) / 100) * graphHeight;
-  const points = (key: "cpu_percent" | "memory_percent") =>
-    data.map((sample, index) => `${x(index)},${y(sample[key])}`).join(" ");
+  // Keep the time axis continuous, but never interpolate across an outage.
+  const gapBefore = data.map((sample, i) => i > 0 &&
+    Date.parse(sample.observed_at) - Date.parse(data[i - 1].observed_at) > staleMs);
+  const isolated = (i: number) => (i === 0 || gapBefore[i]) && (i === count - 1 || gapBefore[i + 1]);
+  const path = (key: "cpu_percent" | "memory_percent") =>
+    data.map((sample, i) => `${!i || gapBefore[i] ? "M" : "L"}${x(i)} ${y(sample[key])}`).join(" ");
+  const hoverBounds = data.map((_, i) => {
+    const left = !i ? pad.left : gapBefore[i] ? x(i) - 6 : (x(i - 1) + x(i)) / 2;
+    const right = i === count - 1 ? width - pad.right :
+      gapBefore[i + 1] ? x(i) + 6 : (x(i) + x(i + 1)) / 2;
+    return { x: left, width: Math.max(1, right - left) };
+  });
   const activeIndex = activeTime === null ? count - 1 : data.findIndex((sample) => sample.observed_at === activeTime);
   const hoverIndex = activeTime === null || activeIndex < 0 ? null : activeIndex;
   const setHoverIndex = (index: number | null) => setActiveTime(index === null ? null : data[index]?.observed_at ?? null);
   const active = data[activeIndex];
   const latest = data.at(-1);
-  const cpu = latest?.cpu_percent ?? selectedNode?.latestCpu;
-  const memory = latest?.memory_percent ?? selectedNode?.latestMemory;
+  const cpu = latest?.cpu_percent;
+  const memory = latest?.memory_percent;
+  const latestAt = latest && new Date(latest.observed_at).toLocaleString("vi-VN", { hour12: false });
+  const historical = selectedNode?.status !== "online" || !validMetric(selectedNode.latestCpu);
+  const reading = historical ? "Mẫu đã ghi" : "Mẫu mới nhất";
   const tooltipVisible = hoverIndex !== null && Boolean(active);
   useEffect(() => {
     const element = tooltipRef.current;
@@ -83,9 +97,11 @@ export function TelemetryChart({
     x(hoverIndex) + 14 + tooltipWidth <= width - 8 ? x(hoverIndex) + 14 : x(hoverIndex) - tooltipWidth - 14));
 
   return (
-    <section ref={containerRef} className="chart-panel" aria-label="Biểu đồ tài nguyên">
-      <div className="chart-panel-header">
-        <span className="chart-reading-label">Giá trị mới nhất{latest && ` · ${clock(latest.observed_at)}`}</span>
+    <section className="chart-panel" aria-label="Biểu đồ tài nguyên">
+      {latest && <div className="chart-panel-header">
+        <span className="chart-reading-label">
+          {reading}<time dateTime={latest.observed_at}>{latestAt}</time>
+        </span>
         <div className="chart-legends">
           {(() => {
             const hw = selectedNode ? getNodeHardware(selectedNode) : null;
@@ -95,7 +111,7 @@ export function TelemetryChart({
                   type="button"
                   className={`legend-pill ${showCpu ? "" : "series-hidden"}`}
                   aria-pressed={showCpu}
-                  onClick={() => setShowCpu(!showCpu)}
+                  onClick={() => { if (showCpu) setShowMem(true); setShowCpu(!showCpu); }}
                 >
                   <div className="legend-pill-header">
                     <span className="legend-color-dot cpu" />
@@ -110,7 +126,7 @@ export function TelemetryChart({
                   type="button"
                   className={`legend-pill ${showMem ? "" : "series-hidden"}`}
                   aria-pressed={showMem}
-                  onClick={() => setShowMem(!showMem)}
+                  onClick={() => { if (showMem) setShowCpu(true); setShowMem(!showMem); }}
                 >
                   <div className="legend-pill-header">
                     <span className="legend-color-dot memory" />
@@ -125,7 +141,7 @@ export function TelemetryChart({
             );
           })()}
         </div>
-      </div>
+      </div>}
       {!selectedNode ? (
         <div className="panel-empty">
           <Server size={28} />
@@ -153,8 +169,8 @@ export function TelemetryChart({
         <div ref={canvasRef} className="chart-canvas-container">
           {hoverIndex !== null && active && (
             <div ref={tooltipRef} className="chart-tooltip-box" style={{ left: tooltipLeft }}>
-              <time dateTime={active.observed_at}>{clock(active.observed_at)}</time>
-              {showCpu && <span>CPU <b>{active.cpu_percent.toFixed(1)}%</b></span>}
+              <time dateTime={active.observed_at}>{new Date(active.observed_at).toLocaleString("vi-VN", { hour12: false })}</time>
+              {showCpu && <span>CPU <b>{formatPercent(active.cpu_percent)}</b></span>}
               {showMem && <span>RAM <b>{active.memory_percent.toFixed(1)}%</b></span>}
             </div>
           )}
@@ -164,8 +180,9 @@ export function TelemetryChart({
             style={{ width: "100%", height: "100%", display: "block" }}
             role="img"
             tabIndex={0}
-            aria-label={`${count} mẫu tài nguyên của ${selectedNode.hostname}. CPU ${formatPercent(cpu)}, RAM ${formatPercent(memory)} mới nhất. Dùng phím mũi tên để xem từng mẫu.`}
+            aria-label={`${count} mẫu tài nguyên của ${nodeLabel(selectedNode)}. ${reading} ${latestAt}. CPU ${formatPercent(cpu)}, RAM ${formatPercent(memory)}. Dùng phím mũi tên để xem từng mẫu.`}
             onMouseLeave={() => setHoverIndex(null)}
+            onMouseMove={event => { if ((event.target as SVGElement).tagName !== "rect" && hoverIndex !== null) setHoverIndex(null); }}
             onKeyDown={(event) => {
               if (
                 ["ArrowLeft", "ArrowRight", "Home", "End", "Escape"].includes(
@@ -179,7 +196,10 @@ export function TelemetryChart({
                 setHoverIndex(Math.min(count - 1, (hoverIndex ?? -1) + 1));
               if (event.key === "Home") setHoverIndex(0);
               if (event.key === "End") setHoverIndex(count - 1);
-              if (event.key === "Escape") setHoverIndex(null);
+              if (event.key === "Escape" && hoverIndex !== null) {
+                event.stopPropagation();
+                setHoverIndex(null);
+              }
             }}
             onBlur={() => setHoverIndex(null)}
           >
@@ -206,8 +226,8 @@ export function TelemetryChart({
             ))}
             {showMem && (
               <>
-                <polyline
-                  points={points("memory_percent")}
+                <path
+                  d={path("memory_percent")}
                   fill="none"
                   stroke="var(--chart-memory)"
                   strokeWidth="2.5"
@@ -218,8 +238,8 @@ export function TelemetryChart({
             )}
             {showCpu && (
               <>
-                <polyline
-                  points={points("cpu_percent")}
+                <path
+                  d={path("cpu_percent")}
                   fill="none"
                   stroke="var(--chart-cpu)"
                   strokeWidth="2.5"
@@ -233,22 +253,17 @@ export function TelemetryChart({
                 {clock(new Date(time).toISOString())}
               </text>
             ))}
-            {count === 1 && <g>
-              {showCpu && <circle cx={x(0)} cy={y(data[0].cpu_percent)} r={4} fill="var(--chart-cpu)" />}
-              {showMem && <circle cx={x(0)} cy={y(data[0].memory_percent)} r={4} fill="var(--chart-memory)" />}
-            </g>}
+            {data.map((sample, index) => isolated(index) && (
+              <g key={sample.observed_at}>
+                {showCpu && <circle cx={x(index)} cy={y(sample.cpu_percent)} r={4} fill="var(--chart-cpu)" />}
+                {showMem && <circle cx={x(index)} cy={y(sample.memory_percent)} r={4} fill="var(--chart-memory)" />}
+              </g>
+            ))}
             {data.map((sample, index) => (
               <rect
-                key={`${sample.observed_at}-${index}`}
-                x={index ? (x(index - 1) + x(index)) / 2 : pad.left}
+                key={sample.observed_at}
+                {...hoverBounds[index]}
                 y={pad.top}
-                width={Math.max(
-                  1,
-                  (index < count - 1
-                    ? (x(index) + x(index + 1)) / 2
-                    : width - pad.right) -
-                    (index ? (x(index - 1) + x(index)) / 2 : pad.left),
-                )}
                 height={graphHeight}
                 fill="transparent"
                 onMouseEnter={() => setHoverIndex(index)}
@@ -289,15 +304,16 @@ export function TelemetryChart({
             )}
           </svg>
           <span className="sr-only" role="status">
-            {hoverIndex !== null && active ? `Đang xem ${clock(active.observed_at)}.${showCpu ? ` CPU ${formatPercent(active.cpu_percent)}.` : ""}${showMem ? ` RAM ${formatPercent(active.memory_percent)}.` : ""}` : ""}
+            {hoverIndex !== null && active ? `Đang xem ${new Date(active.observed_at).toLocaleString("vi-VN", { hour12: false })}.${showCpu ? ` CPU ${formatPercent(active.cpu_percent)}.` : ""}${showMem ? ` RAM ${formatPercent(active.memory_percent)}.` : ""}` : ""}
           </span>
         </div>
       )}
-      <div className="chart-foot">
-        <span>
-          {count} mẫu · CPU / RAM (%) {count > 0 && `· Mẫu mới nhất ${clock(data[count - 1].observed_at)}`}
-        </span>
-      </div>
+      {count > 0 && !error && (
+        <div className="chart-foot">
+          <span>{count} mẫu · CPU / RAM (%)</span>
+          {gapBefore.includes(true) && <span>Khoảng trống là thời gian thiếu mẫu.</span>}
+        </div>
+      )}
     </section>
   );
 }

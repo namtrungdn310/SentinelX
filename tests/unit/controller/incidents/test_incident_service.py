@@ -492,3 +492,45 @@ async def test_correlate_events_separates_resource_detectors_and_resolves_quiet(
     )
     assert resolved == 1
     assert stale_inc.status == IncidentStatus.RESOLVED.value
+
+
+@pytest.mark.asyncio
+async def test_network_incidents_split_by_detector_and_evidence_gap() -> None:
+    repo = AsyncMock()
+    repo.find_recently_closed_incident.return_value = None
+    project, node = uuid.uuid4(), uuid.uuid4()
+    ip = "198.51.100.5"
+    first = make_event(detector_name="syn_flood_detector")
+    first.attacker_ip = ip
+    first.details = NetworkAnomalyDetail(
+        attack_type="SYN_FLOOD", source_ip=ip, destination_ip="192.0.2.1",
+        protocol="tcp", packet_count=100,
+    )
+    scan = first.model_copy(update={
+        "id": str(uuid.uuid4()), "detector_name": "port_scan_detector",
+        "details": first.details.model_copy(update={"attack_type": "PORT_SCAN"}),
+    })
+    later = first.model_copy(update={
+        "id": str(uuid.uuid4()), "detected_at": first.detected_at + timedelta(seconds=91),
+    })
+    created: list[IncidentModel] = []
+
+    async def create(item: IncidentModel) -> None:
+        item.id = uuid.uuid4()
+        created.append(item)
+
+    def find(*args: object, **kwargs: object) -> IncidentModel | None:
+        return next((i for i in created if i.correlation_key == kwargs["correlation_key"]), None)
+
+    repo.create.side_effect = create
+    repo.find_active_incident.side_effect = find
+    result = await IncidentService(repo).correlate_events(project, node, [later, scan, first])
+    assert len(result) == 3
+    assert len({inc.id for inc, _ in result}) == 3
+    assert all(inc.attacker_ip == ip for inc, _ in result)
+    assert all(i.status == "DETECTED" for i in created)
+    assert {i.correlation_key for i in created} == {
+        f"network:{ip}|{first.incident_id}",
+        f"network:{ip}|syn_flood_detector",
+        f"network:{ip}|port_scan_detector",
+    }

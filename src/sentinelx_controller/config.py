@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any, ClassVar
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import (
@@ -107,6 +107,10 @@ class ControllerSettings(BaseSettings):
         default=None,
         description="Bearer token sent to sentinelx_lb /lb/admin/* endpoints",
     )
+    allow_custom_lb_urls: bool = Field(
+        default=False,
+        description="Allow project API overrides even with a configured system LB endpoint",
+    )
     default_lb_url: str | None = Field(
         default=None,
         description=(
@@ -118,6 +122,19 @@ class ControllerSettings(BaseSettings):
         default_factory=lambda: ["*"],
         description="Allowed CORS origins for Dashboard browser requests",
     )
+    agent_controller_url: str | None = None
+
+    @field_validator("agent_controller_url")
+    @classmethod
+    def validate_agent_url(cls, value: str | None) -> str | None:
+        if not value:
+            return None
+        url = urlsplit(value)
+        if (url.scheme not in {"http", "https"} or not url.hostname or url.username is not None
+                or url.query or url.fragment or url.port == 0 or any(ch.isspace() for ch in value)):
+            raise ValueError("Expected a reachable HTTP(S) Controller URL without credentials")
+        return value.rstrip("/")
+
     agent_bundle_dir: Path = Field(
         default=Path("dist/agent"),
         description="Directory containing built standalone Agent release tarballs",

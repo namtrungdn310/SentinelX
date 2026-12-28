@@ -1,13 +1,20 @@
 """Bounded, canonical command parameters shared by Controller and Agent."""
 
 import ipaddress
+from datetime import datetime
 from typing import Any
 
+WORKLOAD_UNIT = "sentinelx-demo-workload.service"
+WORKLOAD_ACTIONS = {
+    "RESTART_WORKLOAD": "cpu_threshold_detector",
+    "CLEAR_APP_CACHE": "memory_exhaustion_detector",
+}
 SUPPORTED_ACTIONS = frozenset(
     {
         "BLOCK_IP_NFTABLES",
         "UNBLOCK_IP_NFTABLES",
         "ALERT_ONLY",
+        *WORKLOAD_ACTIONS,
     }
 )
 PROTECTED_SYSTEM_SERVICES = frozenset(
@@ -50,6 +57,16 @@ def normalize_command(
         raise ValueError(f"Action {action_type} is not supported by a CORE executor")
     normalized = dict(payload)
     if action_type == "ALERT_ONLY":
+        return None, normalized
+    if action_type in WORKLOAD_ACTIONS:
+        if (
+            target_ip is not None
+            or set(payload) != {"target", "observed_at"}
+            or payload["target"] != WORKLOAD_UNIT
+            or not isinstance(payload["observed_at"], str)
+            or datetime.fromisoformat(payload["observed_at"]).tzinfo is None
+        ):
+            raise ValueError("Expected fixed workload and timestamp only")
         return None, normalized
     if target_ip is None:
         raise ValueError("Target IP is required")

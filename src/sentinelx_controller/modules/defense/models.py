@@ -80,4 +80,5 @@ class DefenseActionModel(Base):
     applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     effective_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    history_removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     execution_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)

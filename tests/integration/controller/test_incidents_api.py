@@ -116,3 +116,32 @@ async def test_incidents_crud_flow(
         # 8. Not found returns 404
         missing_res = await client.get(f"/api/v1/incidents/{uuid.uuid4()}")
         assert missing_res.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_delete_resolved_is_scoped_and_atomic(
+    test_app: tuple[FastAPI, async_sessionmaker[AsyncSession]],
+) -> None:
+    app, sessions = test_app
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        project = (await client.post("/api/v1/projects", json={"name": "Cleanup"})).json()
+        project_id = project["project_id"]
+        ids = [uuid.uuid4() for _ in range(5)]
+        states = ["RESOLVED", "RESOLVED", "DETECTED", "MITIGATING", "FALSE_POSITIVE"]
+        async with sessions.begin() as db:
+            for key, state in zip(ids, states, strict=True):
+                db.add(IncidentModel(
+                    id=key, project_id=uuid.UUID(project_id), status=state,
+                    title="Resource", severity="HIGH", started_at=datetime.now(UTC),
+                ))
+        path = "/api/v1/incidents/resolved/delete"
+        batch = {"project_id": project_id, "ids": [str(k) for k in ids[:2]]}
+        assert (await client.post(path, json={**batch, "ids": []})).status_code == 422
+        wrong = {**batch, "project_id": str(uuid.uuid4())}
+        assert (await client.post(path, json=wrong)).status_code == 409
+        for protected in ids[2:]:
+            mixed = {**batch, "ids": [str(ids[0]), str(protected)]}
+            assert (await client.post(path, json=mixed)).status_code == 409
+        assert (await client.post(path, json=batch)).status_code == 204
+        left = (await client.get("/api/v1/incidents")).json()
+        assert {item["id"] for item in left["items"]} == {str(k) for k in ids[2:]}

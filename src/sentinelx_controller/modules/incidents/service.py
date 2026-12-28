@@ -84,7 +84,7 @@ def _extract_defense_status(summary: str | None, status: str) -> IncidentDefense
 
 def _extract_attacker_ip(model: IncidentModel) -> str | None:
     if model.correlation_key and model.correlation_key.startswith("network:"):
-        ip = model.correlation_key.removeprefix("network:").strip()
+        ip = model.correlation_key.removeprefix("network:").split("|", 1)[0].strip()
         return ip or None
     return None
 
@@ -117,6 +117,11 @@ def _extract_ports_from_events(events: list[DetectionEventResponse]) -> list[int
 
 
 def _expected_title(event: DetectionEventContract) -> str:
+    if (
+        isinstance(event.details, ResourceAnomalyDetail)
+        and event.details.metric_name == "service_memory_percent"
+    ):
+        return "RAM dịch vụ gần giới hạn"
     if event.detector_name == "traffic_spike_detector":
         attack_type = getattr(event.details, "attack_type", None)
         if not attack_type and isinstance(event.details, dict):
@@ -154,6 +159,12 @@ def _format_event_summary(event: DetectionEventContract) -> str:
         mount = extra.get("mount_point")
         head = f"{label} {mount}" if mount else label
         parts = [f"{head}: {details.current_value:.1f}% (>= {details.threshold_value:.1f}%)"]
+        if details.metric_name == "service_memory_percent":
+            parts[0] = (
+                f"{extra.get('service_unit', 'Dịch vụ')} dùng {details.current_value:.1f}% "
+                f"ngân sách RAM (ngưỡng {details.threshold_value:.1f}%)"
+            )
+            parts.append(f"RAM toàn máy {extra.get('host_memory_percent', '—')}%")
         if details.consecutive_samples > 1:
             sample_txt = f"{details.consecutive_samples} mẫu"
             if details.window_duration_seconds > 0:
@@ -267,31 +278,42 @@ class IncidentService:
 
         # 1. Tìm incident đang hoạt động gần nhất của project
         await self._repo.lock_node(node_id)
-        correlation_key = (
-            f"network:{events[0].attacker_ip}"
-            if events[0].attacker_ip
-            else f"resource:{events[0].detector_name}"
-        )
-        # Split different attacker/detector contexts rather than merging unrelated incidents.
-        groups: dict[str, list[DetectionEventContract]] = {}
-        for event in events:
+        # Separate detector contexts and split batches across observation gaps.
+        groups: dict[str, list[list[DetectionEventContract]]] = {}
+        gap_limit = min(self._correlation_window, timedelta(seconds=90))
+        for event in sorted(events, key=lambda e: e.detected_at):
             key = (
-                f"network:{event.attacker_ip}"
+                f"network:{event.attacker_ip}|{event.detector_name}"
                 if event.attacker_ip
-                else f"resource:{event.detector_name}"
+                else f"resource:{event.resource_key}"
             )
-            groups.setdefault(key, []).append(event)
-        if len(groups) > 1:
+            batches = groups.setdefault(key, [])
+            if not batches or event.detected_at - batches[-1][-1].detected_at > gap_limit:
+                batches.append([])
+            batches[-1].append(event)
+        if len(groups) > 1 or len(next(iter(groups.values()))) > 1:
             combined: list[tuple[IncidentResponse, list[DetectionEventContract]]] = []
-            for group in groups.values():
-                combined.extend(await self.correlate_events(project_id, node_id, group))
+            for batches in groups.values():
+                for batch in batches:
+                    combined.extend(await self.correlate_events(project_id, node_id, batch))
             return combined
+        correlation_key = next(iter(groups))
+        events = groups[correlation_key][0]
         active_incident = await self._repo.find_active_incident(
             project_id,
             since,
             node_id=node_id,
             correlation_key=correlation_key,
         )
+        if active_incident is not None:
+            previous = ensure_utc(active_incident.last_event_at or active_incident.started_at)
+            if ensure_utc(events[0].detected_at) - previous > gap_limit:
+                # Free the unique active key without closing an unconfirmed incident
+                # or disturbing its action ownership and recovery lifecycle.
+                prefix = correlation_key.split("|", 1)[0]
+                active_incident.correlation_key = f"{prefix}|{active_incident.id}"
+                await self._repo.save(active_incident)
+                active_incident = None
         is_new = False
 
         if active_incident is None:
@@ -385,7 +407,10 @@ class IncidentService:
                 f"{new_summary}{preserved_suffix}" if preserved_suffix else new_summary
             )
             await self._repo.save(active_incident)
-        active_incident.last_event_at = max(e.detected_at for e in events)
+        active_incident.last_event_at = max(
+            ensure_utc(active_incident.last_event_at or active_incident.started_at),
+            *(ensure_utc(e.detected_at) for e in events),
+        )
 
         # 2. Cập nhật incident_id cho từng event và lưu vào DB
         event_uuids: list[uuid.UUID] = []
@@ -790,6 +815,11 @@ class IncidentService:
 
         count = await self._event_count(model.id)
         return self._to_response(model, event_count=count)
+
+    async def delete_resolved(self, project_id: uuid.UUID, ids: set[uuid.UUID]) -> None:
+        if await self._repo.delete_resolved(project_id, ids) != len(ids):
+            # The request transaction rolls back the entire selection on conflict.
+            raise HTTPException(409, "Danh sách sự cố đã thay đổi. Hãy kiểm tra và chọn lại.")
 
     async def delete_incident(self, incident_id_str: str) -> None:
         """Xóa vĩnh viễn một sự cố đã giải quyết / đã đóng khỏi danh sách theo dõi."""

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  fetchDetectionEvents,
   fetchDefenseActions,
   fetchIncidents,
   fetchNodeMetrics,
@@ -12,23 +11,46 @@ import {
   updateNode as apiUpdateNode,
   deleteNode as apiDeleteNode,
 } from "./api";
-import { mergeEvents } from "./events";
+import { connectionChange, isJournalEvent, isNotableEvent, mergeEvents, signalTime } from "./events";
 import type {
   DefenseAction,
   Incident,
   MetricSample,
   Node,
-  NodeLBRoleType,
   PresetProfileType,
   Project,
   ProjectLBConfig,
   RealtimeMessage,
 } from "./types";
+import { createSyncQueue, type Scope } from "./realtimeSync";
 import { useWebSocket } from "./useWebSocket";
-import { mergeSamples } from "./telemetry";
+import { trackOfflineSample } from "./overview";
+import { mergeSamples, overviewSampleLimit } from "./telemetry";
 import type { SecurityToastPayload } from "./components/SecurityToast";
 
+// Scope before paging so a long history cannot hide active incidents or rules.
+async function fetchOpenIncidents() {
+  const pages = await Promise.all(["DETECTED", "MITIGATING"].map(status =>
+    fetchIncidents({ status, limit: 100, allPages: true })));
+  return [...new Map(pages.flat().map(item => [item.id, item])).values()];
+}
+
+function fetchAppliedActions() {
+  return fetchDefenseActions({ status: "APPLIED", limit: 100, allPages: true });
+}
+
+function metricFields(latest: MetricSample) {
+  return {
+    latestCpu: latest.cpu_percent,
+    latestMemory: latest.memory_percent,
+    latestDisk: latest.disk_percent ?? undefined,
+    latestRxBytes: latest.network_rx_bytes ?? undefined,
+    latestTxBytes: latest.network_tx_bytes ?? undefined,
+  };
+}
+
 interface Snapshot {
+  signals: Record<string, { at: number; request: number }>;
   projects: Project[];
   nodes: Node[];
   events: RealtimeMessage[];
@@ -37,6 +59,7 @@ interface Snapshot {
 }
 
 const EMPTY_SNAPSHOT: Snapshot = {
+  signals: {},
   projects: [],
   nodes: [],
   events: [],
@@ -48,6 +71,7 @@ export function useInfrastructure() {
   const [snapshot, setSnapshot] = useState<Snapshot>(EMPTY_SNAPSHOT);
   const [isRefreshing, setIsRefreshing] = useState(true);
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [unavailable, setUnavailable] = useState({ incidents: false, actions: false });
   const [chartRequest, setChartRequest] = useState<{
     nodeId: string;
     loading: boolean;
@@ -58,7 +82,26 @@ export function useInfrastructure() {
   const [defenseActions, setDefenseActions] = useState<DefenseAction[]>([]);
   const [securityToasts, setSecurityToasts] = useState<SecurityToastPayload[]>([]);
 
+  const queue = useRef<ReturnType<typeof createSyncQueue> | null>(null);
+  const [policyRevision, setPolicyRevision] = useState(0);
+  const [settingsRevision, setSettingsRevision] = useState(0);
+  const [lbRevision, setLbRevision] = useState(0);
+  const securityVersion = useRef(0);
+  const inventoryVersion = useRef(0);
+  const requestSync = useCallback((scope: Scope) => {
+    if (scope === "incidents") securityVersion.current++;
+    if (scope === "inventory" || scope === "settings") inventoryVersion.current++;
+    queue.current?.request(scope);
+  }, []);
   const requestId = useRef(0);
+  const pendingNames = useRef(new Map<string, string | null>());
+  const applyName = useCallback((nodeId: string, display_name: string | null) => {
+    pendingNames.current.set(nodeId, display_name);
+    setSnapshot(prev => ({
+      ...prev,
+      nodes: prev.nodes.map(n => n.id === nodeId ? { ...n, display_name } : n),
+    }));
+  }, []);
   const historyRequestId = useRef(0);
 
   const pushSecurityToast = useCallback((toast: SecurityToastPayload) => {
@@ -82,20 +125,30 @@ export function useInfrastructure() {
   const handleMessage = useCallback(
     (message: RealtimeMessage) => {
       if (message.event === "pong") return;
+      if (message.event === "dashboard_changed") {
+        const scope = message.data.scope;
+        if (scope === "inventory" || scope === "policies" || scope === "settings" ||
+            scope === "incidents" || scope === "lb") requestSync(scope);
+        return;
+      }
+      if (message.event === "node_renamed") {
+        const { node_id, display_name } = message.data;
+        if (node_id && (display_name === null || typeof display_name === "string")) {
+          applyName(node_id, display_name);
+        }
+        return;
+      }
 
       if (message.event === "incident_alert") {
-        setIncidentRevision((r) => r + 1);
-        void fetchIncidents({ limit: 100 })
-          .then((items) => setIncidents(items))
-          .catch(() => null);
+        requestSync("incidents");
         pushSecurityToast({
           id: `toast-inc-${Date.now()}`,
           type: "incident",
-          title: "Phát hiện sự cố an ninh mới",
+          title: message.data.attacker_ip ? "Phát hiện sự cố mạng" : "Phát hiện sự cố tài nguyên",
           message: String(
             message.data.summary ||
               message.data.title ||
-              "Tấn công bất thường được ghi nhận",
+              "Hệ thống vừa ghi nhận bất thường.",
           ),
           attackerIp:
             typeof message.data.attacker_ip === "string"
@@ -108,7 +161,7 @@ export function useInfrastructure() {
           targetView: "incidents",
         });
       } else if (message.event === "incident_update") {
-        setIncidentRevision((r) => r + 1);
+        requestSync("incidents");
         const updatedId = typeof message.data.id === "string" ? message.data.id : null;
         if (updatedId) {
           setIncidents((prev) =>
@@ -151,10 +204,7 @@ export function useInfrastructure() {
           );
         }
       } else if (message.event === "defense_action_created") {
-        setIncidentRevision((r) => r + 1);
-        void fetchDefenseActions({ limit: 100 })
-          .then((items) => setDefenseActions(items))
-          .catch(() => null);
+        requestSync("incidents");
         const actionType = String(message.data.action_type ?? "");
         const actionStatus = String(message.data.status ?? "PENDING");
         const targetIp =
@@ -168,7 +218,7 @@ export function useInfrastructure() {
             attackerIp: targetIp,
             targetView: "defense",
           });
-        } else if (actionType === "RESTART_SERVICE" || actionType === "CLEAR_OS_CACHE") {
+        } else if (["RESTART_SERVICE", "CLEAR_OS_CACHE", "RESTART_WORKLOAD", "CLEAR_APP_CACHE"].includes(actionType)) {
           pushSecurityToast({
             id: `toast-def-${Date.now()}`,
             type: "defense",
@@ -176,27 +226,35 @@ export function useInfrastructure() {
             message: "Đang chờ Agent thực thi khôi phục dịch vụ",
             targetView: "incidents",
           });
-        } else {
+        } else if (actionType === "BLOCK_IP_NFTABLES" && ["APPLIED","PENDING","SENT"].includes(actionStatus)) {
           pushSecurityToast({
             id: `toast-def-${Date.now()}`,
             type: "defense",
             title: actionStatus === "APPLIED" ? "Tường lửa đã kích hoạt" : "Lệnh tường lửa mới",
             message:
               actionStatus === "APPLIED"
-                ? "Đã chặn địa chỉ IP nguồn tấn công"
-                : "Đang chờ Agent tải lệnh chặn IP",
+                ? "Agent đã xác nhận chặn IP"
+                : "Chờ Agent xác nhận chặn IP",
             attackerIp: targetIp,
             targetView: "defense",
           });
         }
       } else if (message.event === "defense_action_updated") {
-        setIncidentRevision((r) => r + 1);
-        void fetchDefenseActions({ limit: 100 })
-          .then((items) => setDefenseActions(items))
-          .catch(() => null);
+        requestSync("incidents");
         const actionType = String(message.data.action_type ?? "");
         const actionStatus = String(message.data.status ?? "");
-        if (actionStatus === "APPLIED" && actionType === "BLOCK_IP_NFTABLES") {
+        if (["RESTART_WORKLOAD", "CLEAR_APP_CACHE"].includes(actionType) &&
+            ["APPLIED", "FAILED", "SKIPPED", "EXPIRED"].includes(actionStatus)) {
+          pushSecurityToast({
+            id: `toast-recovery-${Date.now()}`,
+            type: "defense",
+            title: actionType === "RESTART_WORKLOAD" ? "Khởi động lại dịch vụ" : "Dọn bộ nhớ đệm danh mục",
+            message: actionStatus === "APPLIED" ? "Agent đã thực thi lệnh. Hệ thống đang theo dõi các mẫu tiếp theo." :
+              actionStatus === "SKIPPED" ? "Agent đã bỏ qua vì tác vụ không còn đủ điều kiện." :
+              actionStatus === "EXPIRED" ? "Lệnh đã hết hạn." : "Khôi phục thất bại. Xem chi tiết sự cố.",
+            targetView: "incidents",
+          });
+        } else if (actionStatus === "APPLIED" && actionType === "BLOCK_IP_NFTABLES") {
           pushSecurityToast({
             id: `toast-def-ack-${Date.now()}`,
             type: "defense",
@@ -211,22 +269,25 @@ export function useInfrastructure() {
         message.event === "defense_action_reverted" ||
         message.event === "recovery_completed"
       ) {
-        setIncidentRevision((r) => r + 1);
-        void fetchDefenseActions({ limit: 100 })
-          .then((items) => setDefenseActions(items))
-          .catch(() => null);
+        requestSync("incidents");
       }
 
       if (message.event === "network_feature_update") return;
 
+      if (message.event === "node_status" && message.data.previous_status === "unenrolled" &&
+          message.data.status === "online") requestSync("inventory");
+      const request = requestId.current;
       setSnapshot((previous) => {
         const { node_id: nodeId, samples } = message.data;
-        const latest =
-          nodeId && samples?.length
-            ? mergeSamples(previous.histories[nodeId] ?? [], samples).at(-1)
-            : undefined;
+        const merged = nodeId && samples?.length
+          ? mergeSamples(previous.histories[nodeId] ?? [], samples)
+          : undefined;
+        const latest = merged?.at(-1);
+        const signal = signalTime(message);
+        const last = nodeId ? previous.signals[nodeId]?.at : undefined;
+        const accepted = Number.isFinite(signal) && (last === undefined || signal >= last);
         const nodes = previous.nodes.map((node) => {
-          if (node.id !== nodeId) return node;
+          if (node.id !== nodeId || !accepted) return node;
           if (message.event === "metric_update" && latest) {
             return {
               ...node,
@@ -235,11 +296,7 @@ export function useInfrastructure() {
                 typeof message.data.received_at === "string"
                   ? message.data.received_at
                   : message.timestamp,
-              latestCpu: latest.cpu_percent,
-              latestMemory: latest.memory_percent,
-              latestDisk: latest.disk_percent ?? undefined,
-              latestRxBytes: latest.network_rx_bytes ?? undefined,
-              latestTxBytes: latest.network_tx_bytes ?? undefined,
+              ...metricFields(latest),
             };
           }
           const rawStatus = message.data.status;
@@ -248,38 +305,48 @@ export function useInfrastructure() {
             (rawStatus === "online" || rawStatus === "offline" || rawStatus === "unenrolled")
           ) {
             const nextStatus = rawStatus as Node["status"];
-            return {
+            return trackOfflineSample(node, {
               ...node,
               status: nextStatus,
+              ip_address: typeof message.data.ip_address === "string" ? message.data.ip_address
+                : message.data.ip_address === null ? "" : node.ip_address,
+              os_info: typeof message.data.os_info === "string" ? message.data.os_info : node.os_info,
+              hostname: typeof message.data.hostname === "string" ? message.data.hostname : node.hostname,
               agent_capabilities: message.data.agent_capabilities && typeof message.data.agent_capabilities === "object"
                 ? message.data.agent_capabilities as Record<string, unknown> : node.agent_capabilities,
               last_seen:
                 typeof message.data.last_seen === "string"
                   ? message.data.last_seen
                   : node.last_seen,
-            };
+            }, previous.histories[node.id]);
           }
           return node;
         });
-        const isMetricUpdate = message.event === "metric_update";
+        // A metric may be the first signal after a loss. Log the transition once,
+        // even when the corresponding node_status arrives afterwards.
+        const index = previous.nodes.findIndex(node => node.id === nodeId);
+        const change = message.event === "node_status" && isNotableEvent(message)
+          ? message
+          : index < 0 ? null : connectionChange(previous.nodes[index], nodes[index], message.timestamp);
+        const incoming = isJournalEvent(message) ? [message] : [];
+        const notable = change ? [change] : incoming.filter(isNotableEvent);
         return {
           ...previous,
+          signals: nodeId && accepted ? { ...previous.signals, [nodeId]: { at: signal, request } } : previous.signals,
           nodes,
-          events: mergeEvents([message], previous.events),
-          notableEvents: isMetricUpdate
-            ? previous.notableEvents
-            : mergeEvents([message], previous.notableEvents).slice(0, 50),
+          events: incoming.length ? mergeEvents(incoming, previous.events) : previous.events,
+          notableEvents: notable.length ? mergeEvents(notable, previous.notableEvents) : previous.notableEvents,
           histories:
-            nodeId && samples?.length
+            nodeId && merged
               ? {
                   ...previous.histories,
-                  [nodeId]: mergeSamples(previous.histories[nodeId] ?? [], samples),
+                  [nodeId]: merged,
                 }
               : previous.histories,
         };
       });
     },
-    [pushSecurityToast],
+    [pushSecurityToast, applyName, requestSync],
   );
 
   const { isConnected, latencyMs } = useWebSocket({
@@ -287,64 +354,83 @@ export function useInfrastructure() {
     enabled: true,
   });
 
-  const loadData = useCallback(async (_quiet = false) => {
+  const readSnapshot = useCallback(async () => {
+    const security = securityVersion.current;
+    const inventory = inventoryVersion.current;
     const ticket = ++requestId.current;
+    pendingNames.current.clear();
     setIsRefreshing(true);
-    setConnectionError(null);
     try {
       const [projects, nodes] = await Promise.all([fetchProjects(), fetchNodes()]);
       if (ticket !== requestId.current) return;
-      const [metrics, detections, loadedIncidents, loadedDefenseActions] = await Promise.all([
-        Promise.allSettled(nodes.map((node) => fetchNodeMetrics(node.id, 1))),
-        fetchDetectionEvents().catch(() => null),
-        fetchIncidents({ limit: 100 }).catch(() => null),
-        fetchDefenseActions({ limit: 100 }).catch(() => null),
+      // Publish project switches without waiting for every node's metric history.
+      if (inventory === inventoryVersion.current) {
+        setSnapshot(previous => ({ ...previous, projects }));
+      }
+      const [metrics, loadedIncidents, loadedDefenseActions] = await Promise.all([
+        Promise.allSettled(nodes.map((node) => fetchNodeMetrics(node.id, overviewSampleLimit))),
+        fetchOpenIncidents().catch(() => null),
+        fetchAppliedActions().catch(() => null),
       ]);
       if (ticket !== requestId.current) return;
 
-      if (loadedIncidents !== null) {
+      if (security === securityVersion.current) {
+        setUnavailable({ incidents: loadedIncidents === null, actions: loadedDefenseActions === null });
+      }
+      if (security === securityVersion.current && loadedIncidents !== null) {
         setIncidents(loadedIncidents);
       }
-      if (loadedDefenseActions !== null) {
+      if (security === securityVersion.current && loadedDefenseActions !== null) {
         setDefenseActions(loadedDefenseActions);
       }
 
-      const histories: Record<string, MetricSample[]> = {};
-      const hydratedNodes = nodes.map((node, index) => {
-        const result = metrics[index];
-        const samples = result.status === "fulfilled" ? result.value.samples : [];
-        histories[node.id] = samples;
-        const latest = samples.at(0);
-        return latest
-          ? {
-              ...node,
-              latestCpu: latest.cpu_percent,
-              latestMemory: latest.memory_percent,
-              latestDisk: latest.disk_percent ?? undefined,
-              latestRxBytes: latest.network_rx_bytes ?? undefined,
-              latestTxBytes: latest.network_tx_bytes ?? undefined,
-            }
-          : node;
+      if (inventory !== inventoryVersion.current) return;
+      // A rename can arrive while the earlier REST snapshot is loading.
+      const names = new Map(pendingNames.current);
+      setSnapshot((previous) => {
+        const histories: Record<string, MetricSample[]> = {};
+        const signals: Snapshot["signals"] = {};
+        const live = new Map(previous.nodes.map(n => [n.id, n]));
+        const hydratedNodes = nodes.map((node, index) => {
+          if (names.has(node.id)) node = { ...node, display_name: names.get(node.id) };
+          const seen = Date.parse(node.last_seen ?? "");
+          const last = previous.signals[node.id];
+          if (last && !(seen > last.at)) signals[node.id] = last;
+          else if (Number.isFinite(seen)) signals[node.id] = { at: seen, request: 0 };
+          const updated = live.get(node.id);
+          // Only prefer WS updates delivered during this fetch. A later REST
+          // refresh can independently establish that a host has gone offline.
+          if (updated && last?.request === ticket && !(seen > last.at)) {
+            node = { ...node, hostname: updated.hostname, ip_address: updated.ip_address, os_info: updated.os_info, status: updated.status, last_seen: updated.last_seen, agent_capabilities: updated.agent_capabilities };
+          }
+          const result = metrics[index];
+          const samples = result.status === "fulfilled" ? result.value.samples : [];
+          histories[node.id] = mergeSamples(previous.histories[node.id] ?? [], samples);
+          const latest = histories[node.id].at(-1);
+          return trackOfflineSample(
+            updated, latest ? { ...node, ...metricFields(latest) } : node, histories[node.id],
+          );
+        });
+        return {
+          projects: previous.projects,
+          signals,
+          nodes: hydratedNodes,
+          histories,
+          events: previous.events,
+          notableEvents: previous.notableEvents,
+        };
       });
-      setSnapshot((previous) => ({
-        projects,
-        nodes: hydratedNodes,
-        histories: Object.fromEntries(
-          nodes.map((node) => [
-            node.id,
-            mergeSamples(previous.histories[node.id] ?? [], histories[node.id]),
-          ]),
-        ),
-        events: mergeEvents(detections ?? [], previous.events),
-        notableEvents: mergeEvents(detections ?? [], previous.notableEvents).slice(0, 50),
-      }));
-      if (detections === null || loadedIncidents === null || loadedDefenseActions === null) {
+      setConnectionError(null);
+      if (metrics.some(result => result.status === "rejected")) {
+        setConnectionError("Chưa tải đủ mẫu tài nguyên. Hệ thống sẽ tự đồng bộ lại.");
+      } else if (loadedIncidents === null || loadedDefenseActions === null) {
         setConnectionError(
-          "Đã kết nối Controller nhưng một phần dữ liệu bảo mật chưa tải được. Nhấn Thử lại để đồng bộ.",
+          "Đã kết nối Controller nhưng một phần dữ liệu bảo mật chưa tải được. Hệ thống sẽ tự đồng bộ lại.",
         );
       }
     } catch (err) {
       if (ticket === requestId.current) {
+        setUnavailable({ incidents: true, actions: true });
         const detail = err instanceof Error ? ` (${err.message})` : "";
         setConnectionError(
           `Chưa thể kết nối Controller.${detail} Kiểm tra dịch vụ backend rồi thử lại.`,
@@ -356,40 +442,66 @@ export function useInfrastructure() {
   }, []);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void loadData(false);
-    }, 0);
-    return () => window.clearTimeout(timer);
-  }, [loadData]);
-
-  useEffect(() => {
-    if (!isConnected) return;
-    const timer = window.setTimeout(() => { void loadData(true); }, 0);
-    return () => window.clearTimeout(timer);
-  }, [isConnected, loadData]);
-
-  const cancelRequests = useCallback(() => {
-    requestId.current++;
-    historyRequestId.current++;
-  }, []);
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        event.key.toLowerCase() === "r" &&
-        !event.shiftKey
-      ) {
-        event.preventDefault();
-        void loadData();
+    let disposed = false;
+    const sync = createSyncQueue(async scopes => {
+      const full = scopes.has("full");
+      const settings = full || scopes.has("settings");
+      const inventory = settings || scopes.has("inventory");
+      const policies = full || scopes.has("policies");
+      if (policies) setPolicyRevision(n => n + 1);
+      if (settings) setSettingsRevision(n => n + 1);
+      if (inventory || scopes.has("lb")) setLbRevision(n => n + 1);
+      if (inventory || scopes.has("incidents") || policies) setIncidentRevision(n => n + 1);
+      if (inventory) {
+        await readSnapshot();
+      } else if (scopes.has("incidents")) {
+        const version = securityVersion.current;
+        const [items, actions] = await Promise.all([
+          fetchOpenIncidents().catch(() => null), fetchAppliedActions().catch(() => null),
+        ]);
+        if (disposed || version !== securityVersion.current) return;
+        if (items) setIncidents(items);
+        if (actions) setDefenseActions(actions);
+        setUnavailable({ incidents: !items, actions: !actions });
       }
+    });
+    queue.current = sync;
+    const cancelRequests = () => {
+      requestId.current++;
+      historyRequestId.current++;
     };
-    window.addEventListener("keydown", onKey);
     return () => {
-      window.removeEventListener("keydown", onKey);
+      disposed = true;
+      sync.dispose();
+      queue.current = null;
       cancelRequests();
     };
-  }, [loadData, cancelRequests]);
+  }, [readSnapshot]);
+
+  useEffect(() => {
+    const reconcile = () => {
+      if (!document.hidden) requestSync("full");
+    };
+    // Allow the first socket handshake to finish before starting the REST fallback.
+    const initial = window.setTimeout(reconcile, isConnected ? 0 : 300);
+    const periodic = window.setInterval(reconcile, isConnected ? 60000 : 5000);
+    document.addEventListener("visibilitychange", reconcile);
+    window.addEventListener("online", reconcile);
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(periodic);
+      document.removeEventListener("visibilitychange", reconcile);
+      window.removeEventListener("online", reconcile);
+    };
+  }, [isConnected, requestSync]);
+
+  useEffect(() => {
+    if (!isConnected || (!connectionError && !unavailable.incidents && !unavailable.actions)) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) requestSync("full");
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [isConnected, connectionError, unavailable.incidents, unavailable.actions, requestSync]);
 
   const loadHistory = useCallback(async (nodeId: string, limit: number) => {
     const ticket = ++historyRequestId.current;
@@ -397,13 +509,16 @@ export function useInfrastructure() {
     try {
       const response = await fetchNodeMetrics(nodeId, limit);
       if (ticket !== historyRequestId.current) return;
-      setSnapshot((previous) => ({
-        ...previous,
-        histories: {
-          ...previous.histories,
-          [nodeId]: mergeSamples(previous.histories[nodeId] ?? [], response.samples),
-        },
-      }));
+      setSnapshot(previous => {
+        const history = mergeSamples(previous.histories[nodeId] ?? [], response.samples);
+        const latest = history.at(-1);
+        return {
+          ...previous,
+          nodes: previous.nodes.map(node => node.id === nodeId && latest
+            ? trackOfflineSample(node, { ...node, ...metricFields(latest) }, history) : node),
+          histories: { ...previous.histories, [nodeId]: history },
+        };
+      });
       setChartRequest(null);
     } catch (err) {
       if (ticket === historyRequestId.current) {
@@ -469,7 +584,7 @@ export function useInfrastructure() {
   const addNode = (node: Node) =>
     setSnapshot((previous) => ({
       ...previous,
-      nodes: [node, ...previous.nodes],
+      nodes: previous.nodes.some(n => n.id === node.id) ? previous.nodes : [node, ...previous.nodes],
     }));
 
   const createProject = async (
@@ -481,16 +596,23 @@ export function useInfrastructure() {
     await seedDefaultPolicies(created.id).catch(() => null);
     setSnapshot((prev) => ({
       ...prev,
-      projects: [...prev.projects, created],
+      projects: prev.projects.some(p => p.id === created.id) ? prev.projects : [...prev.projects, created],
     }));
     return created;
   };
 
   const updateProject = async (
     projectId: string,
-    payload: { name?: string; description?: string | null; load_balancer?: ProjectLBConfig },
+    payload: Parameters<typeof apiUpdateProject>[1],
   ): Promise<Project> => {
-    const updated = await apiUpdateProject(projectId, payload);
+    let updated: Project;
+    try {
+      updated = await apiUpdateProject(projectId, payload);
+    } catch (error) {
+      if (payload.load_balancer) requestSync("inventory");
+      throw error;
+    }
+    if (payload.load_balancer) requestSync("inventory");
     setSnapshot((prev) => ({
       ...prev,
       projects: prev.projects.map((p) => (p.id === projectId ? updated : p)),
@@ -500,18 +622,17 @@ export function useInfrastructure() {
 
   const updateNode = async (
     nodeId: string,
-    payload: {
-      hostname?: string;
-      ip_address?: string;
-      lb_role?: NodeLBRoleType;
-      lb_backend_port?: number;
-      lb_health_path?: string | null;
-    },
+    payload: Parameters<typeof apiUpdateNode>[1],
   ): Promise<Node> => {
     const updated = await apiUpdateNode(nodeId, payload);
+    if ("display_name" in payload && Object.keys(payload).length === 1) {
+      applyName(nodeId, updated.display_name ?? null);
+      return updated;
+    }
     setSnapshot((prev) => ({
       ...prev,
-      nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, ...updated } : n)),
+      nodes: prev.nodes.map(n => n.id === nodeId
+        ? trackOfflineSample(n, { ...n, ...updated }, prev.histories[n.id]) : n),
     }));
     return updated;
   };
@@ -534,6 +655,7 @@ export function useInfrastructure() {
     ...snapshot,
     isRefreshing,
     connectionError,
+    unavailable,
     chartRequest,
     isConnected,
     latencyMs,
@@ -543,7 +665,10 @@ export function useInfrastructure() {
     securityToasts,
     pushSecurityToast,
     dismissSecurityToast,
-    loadData: () => loadData(),
+    policyRevision,
+    settingsRevision,
+    lbRevision,
+    loadData: () => requestSync("full"),
     loadHistory,
     addNode,
     createProject,

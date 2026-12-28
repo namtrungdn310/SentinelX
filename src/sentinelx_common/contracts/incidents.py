@@ -25,6 +25,15 @@ class IncidentDefenseStatus(StrEnum):
     EXECUTION_FAILED = "EXECUTION_FAILED"
 
 
+class IncidentDecision(SentinelXBaseModel):
+    event_id: str
+    created_at: datetime
+    status: str
+    action_type: str | None = None
+    automatic: bool
+    reason: str
+
+
 class IncidentResponse(SentinelXBaseModel):
     """Thông tin phản hồi của một sự cố an ninh."""
 
@@ -49,12 +58,14 @@ class IncidentResponse(SentinelXBaseModel):
         default_factory=list,
         description="Danh sách cổng đích bị tác động (nếu có)",
     )
+    latest_decision: IncidentDecision | None = None
     event_count: int = Field(default=0, description="Tổng số detection events thuộc incident này")
 
 
 class IncidentDetailResponse(IncidentResponse):
     """Chi tiết sự cố kèm danh sách các detection events cấu thành."""
 
+    decisions: list[IncidentDecision] = Field(default_factory=list)
     events: list[DetectionEventResponse] = Field(
         default_factory=list,
         description="Danh sách sự kiện bất thường liên quan",

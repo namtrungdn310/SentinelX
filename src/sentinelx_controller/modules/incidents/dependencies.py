@@ -23,7 +23,7 @@ def get_incident_service(
 ) -> IncidentService:
     """Dependency injection for IncidentService."""
     repo = IncidentRepository(session)
-    publisher = CommittedPublisher(background_tasks, realtime_hub)
+    publisher = CommittedPublisher(background_tasks, realtime_hub, session)
     return IncidentService(
         repository=repo,
         detection_service=detection_service,

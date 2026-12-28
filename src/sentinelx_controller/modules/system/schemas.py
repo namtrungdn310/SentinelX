@@ -33,6 +33,7 @@ class SystemReadinessResponse(BaseModel):
 class AgentBundleMetadataResponse(BaseModel):
     """Metadata for downloading the standalone Linux Agent release tarball."""
 
+    controller_url: str | None = None
     available: bool = Field(description="Whether a built Agent tarball is ready for download")
     release: str | None = Field(default=None, description="Deterministic Agent release identifier")
     filename: str | None = Field(default=None, description="Tarball archive filename")

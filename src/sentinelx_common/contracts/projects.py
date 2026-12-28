@@ -71,6 +71,7 @@ class ProjectUpdateRequest(SentinelXBaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=100)
     description: str | None = Field(default=None, max_length=500)
     load_balancer: ProjectLBConfigContract | None = None
+    expected_load_balancer: ProjectLBConfigContract | None = None
 
 
 class ProjectResponse(SentinelXBaseModel):

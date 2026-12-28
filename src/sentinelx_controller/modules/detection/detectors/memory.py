@@ -40,6 +40,9 @@ class MemoryExhaustionDetector(BaseDetector):
             return None
 
         recent_samples = window_samples[-self._consecutive_samples :]
+        values = [s.memory_percent for s in recent_samples]
+        metric = "memory_percent"
+        context: dict[str, object] = {}
 
         if all(s.memory_percent >= self._critical_threshold for s in recent_samples):
             severity = DetectionSeverity.CRITICAL
@@ -48,7 +51,26 @@ class MemoryExhaustionDetector(BaseDetector):
             severity = DetectionSeverity.HIGH
             active_threshold = self._warning_threshold
         else:
-            return None
+            readings = [s.service_memory for s in recent_samples if s.service_memory is not None]
+            if len(readings) != self._consecutive_samples or len(
+                {(r.unit, r.high_bytes) for r in readings}
+            ) != 1:
+                return None
+            values = [r.percent for r in readings]
+            if min(values) < self._warning_threshold:
+                return None
+            metric = "service_memory_percent"
+            severity = DetectionSeverity.HIGH
+            active_threshold = self._warning_threshold
+            if min(values) >= self._critical_threshold:
+                severity = DetectionSeverity.CRITICAL
+                active_threshold = self._critical_threshold
+            context = {
+                "service_unit": readings[-1].unit,
+                "memory_current_bytes": readings[-1].current_bytes,
+                "memory_high_bytes": readings[-1].high_bytes,
+                "host_memory_percent": recent_samples[-1].memory_percent,
+            }
 
         latest_sample = recent_samples[-1]
         earliest_sample = recent_samples[0]
@@ -57,7 +79,7 @@ class MemoryExhaustionDetector(BaseDetector):
             int((latest_sample.observed_at - earliest_sample.observed_at).total_seconds()),
         )
 
-        excess_ratio = (latest_sample.memory_percent - active_threshold) / max(
+        excess_ratio = (values[-1] - active_threshold) / max(
             1.0, (100.0 - active_threshold)
         )
         confidence = min(1.0, max(0.75, 0.75 + 0.25 * excess_ratio))
@@ -69,13 +91,14 @@ class MemoryExhaustionDetector(BaseDetector):
             attacker_ip=None,
             confidence_score=round(confidence, 3),
             details=ResourceAnomalyDetail(
-                metric_name="memory_percent",
-                current_value=round(latest_sample.memory_percent, 2),
+                metric_name=metric,
+                current_value=round(values[-1], 2),
                 threshold_value=active_threshold,
                 window_duration_seconds=duration_seconds,
                 consecutive_samples=self._consecutive_samples,
                 extra_context={
-                    "window_memory_values": [round(s.memory_percent, 2) for s in recent_samples],
+                    **context,
+                    "window_memory_values": [round(v, 2) for v in values],
                     "process_name": latest_sample.top_process_name,
                     "pid": latest_sample.top_process_pid,
                     "process_percent": latest_sample.top_process_memory_percent

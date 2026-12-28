@@ -13,10 +13,11 @@ from sentinelx_agent.defense.executors.base import BaseDefenseExecutor
 from sentinelx_agent.defense.executors.nftables import NftablesDefenseExecutor
 from sentinelx_agent.defense.executors.noop import NoopDefenseExecutor
 from sentinelx_agent.defense.executors.simulated import SimulatedDefenseExecutor
+from sentinelx_agent.defense.executors.workload import WorkloadExecutor
 from sentinelx_agent.defense.journal import CommandJournal
 from sentinelx_agent.defense.validator import LocalSafetyValidator
 from sentinelx_agent.identity import AgentIdentity
-from sentinelx_common.contracts.command_parameters import SUPPORTED_ACTIONS
+from sentinelx_common.contracts.command_parameters import SUPPORTED_ACTIONS, WORKLOAD_ACTIONS
 from sentinelx_common.contracts.defense import (
     AgentCommandContract,
     CommandAckRequest,
@@ -50,6 +51,11 @@ class CommandProcessor:
             self.executor = NoopDefenseExecutor()
         else:
             self.executor = SimulatedDefenseExecutor()
+        self.workload = (
+            WorkloadExecutor()
+            if settings.workload_recovery and isinstance(self.executor, NftablesDefenseExecutor)
+            else None
+        )
         self.runtime_state = (
             "starting" if isinstance(self.executor, NftablesDefenseExecutor) else "disabled"
         )
@@ -65,7 +71,9 @@ class CommandProcessor:
 
     @property
     def supported_actions(self) -> list[str]:
-        return sorted(SUPPORTED_ACTIONS)
+        if self.workload is not None and self.workload.available():
+            return sorted(SUPPORTED_ACTIONS)
+        return sorted(SUPPORTED_ACTIONS.difference(WORKLOAD_ACTIONS))
 
     def set_identity(self, identity: AgentIdentity) -> None:
         self._identity = identity
@@ -143,13 +151,20 @@ class CommandProcessor:
                         state = DefenseActionStatus.SKIPPED
                         metadata["alert_only"] = True
                     else:
-                        outcome = await self.executor.execute(stored)
-                        if isinstance(self.executor, NftablesDefenseExecutor):
-                            self.runtime_state = "ready" if outcome.success else "degraded"
+                        if stored.action_type in WORKLOAD_ACTIONS:
+                            if not self.workload:
+                                raise RuntimeError("Workload recovery is not enabled locally")
+                            outcome = await self.workload.execute(stored)
+                        else:
+                            outcome = await self.executor.execute(stored)
+                            if isinstance(self.executor, NftablesDefenseExecutor):
+                                self.runtime_state = "ready" if outcome.success else "degraded"
                         metadata.update(outcome.metadata)
                         reason = outcome.error_message
                         if outcome.success:
-                            if outcome.metadata.get("simulated") or outcome.metadata.get(
+                            if outcome.metadata.get("skipped"):
+                                state = DefenseActionStatus.SKIPPED
+                            elif outcome.metadata.get("simulated") or outcome.metadata.get(
                                 "simulated_platform"
                             ):
                                 state = DefenseActionStatus.SIMULATED

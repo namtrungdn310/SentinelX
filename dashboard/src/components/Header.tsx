@@ -1,18 +1,24 @@
-import { useRef, useEffect } from "react";
-import { Search, Radio, RefreshCw } from "lucide-react";
+import { useRef, useEffect, useState, type RefObject } from "react";
+import { Search, Menu, Moon, Sun } from "lucide-react";
 
 interface HeaderProps {
+  projectName?: string;
+  hideSearch?: boolean;
+  page?: string;
+  expanded?: boolean;
+  onMenu?: () => void;
+  menuButton?: RefObject<HTMLButtonElement | null>;
   selectedProject?: string | null;
   searchQuery: string;
   onSearchChange: (query: string) => void;
   onSearchSubmit?: () => void;
   isConnected: boolean;
   latencyMs: number | null;
-  onRefresh: () => void;
-  isRefreshing: boolean;
 }
 
-export function Header(props: HeaderProps) {
+export function Header({menuButton, ...props}: HeaderProps) {
+  const [dark, setDark] = useState(() => typeof document !== "undefined" && document.documentElement.dataset.theme === "dark");
+  const label = dark ? "Giao diện sáng" : "Giao diện tối";
   const searchRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -23,7 +29,7 @@ export function Header(props: HeaderProps) {
         !target.isContentEditable
       ) {
         event.preventDefault();
-        searchRef.current?.focus();
+        (searchRef.current ?? document.querySelector<HTMLInputElement>("#journal-search, #ops-search"))?.focus();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -32,7 +38,9 @@ export function Header(props: HeaderProps) {
 
   return (
     <header className="topbar">
-      <div className="global-search">
+      <button ref={menuButton} className="tool menu-open" aria-label="Mở điều hướng" aria-controls="navigation" aria-expanded={props.expanded} onClick={props.onMenu}><Menu size={19}/></button>
+      {props.page && <div className="crumb">{props.projectName && <><span>{props.projectName}</span><i>/</i></>}{props.page}</div>}
+      {!props.hideSearch && <div className="global-search">
         <Search size={16} />
         <input
           ref={searchRef}
@@ -56,7 +64,7 @@ export function Header(props: HeaderProps) {
           }}
         />
         <kbd>/</kbd>
-      </div>
+      </div>}
 
       {props.selectedProject && (
         <div className="topbar-actions">
@@ -65,34 +73,22 @@ export function Header(props: HeaderProps) {
               props.isConnected ? "connected" : "reconnecting"
             }`}
             role="status"
+            aria-label={props.isConnected ? "Đã kết nối Controller" : "Đang kết nối lại"}
+            title={props.isConnected && props.latencyMs !== null ? `Độ trễ tới Controller · ${props.latencyMs} ms` : undefined}
           >
-            <Radio
-              size={14}
-              className={!props.isConnected ? "spin-animation" : ""}
-            />
+            <i aria-hidden="true" />
             <span>
-              {props.isConnected ? "Đã kết nối" : "Đang kết nối lại"}
-              {props.isConnected && props.latencyMs !== null && (
-                <small>{props.latencyMs} ms</small>
-              )}
+              {props.isConnected ? "Đã kết nối Controller" : "Đang kết nối lại"}
             </span>
           </span>
-
-          <button
-            type="button"
-            className="btn btn-outline btn-sm"
-            onClick={props.onRefresh}
-            disabled={props.isRefreshing}
-            aria-label="Làm mới dữ liệu từ Controller"
-          >
-            <RefreshCw
-              size={13}
-              className={props.isRefreshing ? "spin-animation" : ""}
-            />
-            <span>{props.isRefreshing ? "Đang kết nối..." : "Làm mới"}</span>
-          </button>
         </div>
       )}
+      <button className="tool framed" aria-label={label} title={label} onClick={() => {
+        const theme = dark ? "light" : "dark";
+        document.documentElement.dataset.theme = theme;
+        setDark(!dark);
+        try { localStorage.setItem("sentinelx-theme", theme); } catch { /* Session only */ }
+      }}>{dark ? <Sun size={17}/> : <Moon size={17}/>}</button>
     </header>
   );
 }

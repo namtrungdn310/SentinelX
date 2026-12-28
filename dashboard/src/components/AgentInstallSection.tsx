@@ -1,310 +1,90 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { Check, Copy, Download, Shield, Terminal } from "lucide-react";
+import { useEffect, useId, useState } from "react";
+import { Check, Copy, Terminal } from "lucide-react";
 import type { AgentBundleInfo } from "../types";
-import {
-  type AgentInstallMode,
-  buildDevUvCommand,
-  buildLinuxBundleCommand,
-  formatBundleSize,
-} from "../agentInstall";
-
-const COMMON_IFACES = ["tailscale0", "ens33", "eth0", "enp0s3"] as const;
-
-function isLoopbackControllerUrl(rawUrl: string): boolean {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return false;
-  try {
-    const host = new URL(trimmed).hostname.toLowerCase();
-    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
-  } catch {
-    return /(?:^|\/\/)(?:localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(trimmed);
-  }
-}
+import { agentSetupError, buildLinuxBundleCommand } from "../agentInstall";
 
 interface Props {
   nodeId: string;
   token: string;
   controllerUrl: string;
-  onControllerUrlChange?: (nextUrl: string) => void;
   bundleInfo: AgentBundleInfo | null;
   bundleLoading?: boolean;
+  expiresAt?: string;
 }
 
 export function AgentInstallSection({
-  nodeId,
-  token,
-  controllerUrl,
-  onControllerUrlChange,
-  bundleInfo,
-  bundleLoading = false,
+  nodeId, token, controllerUrl, bundleInfo, bundleLoading, expiresAt,
 }: Props) {
   const id = useId();
-  const [mode, setMode] = useState<AgentInstallMode>("bundle");
-  const [enableCapture, setEnableCapture] = useState(true);
-  const [networkInterface, setNetworkInterface] = useState("");
-  const [enableDefense, setEnableDefense] = useState(true);
-  const [forceEnroll, setForceEnroll] = useState(false);
-  const [copiedTarget, setCopiedTarget] = useState<"command" | "token" | null>(null);
-  const [copyError, setCopyError] = useState<string | null>(null);
-  const copyTimerRef = useRef<number | null>(null);
-
+  const [enableCapture, setCapture] = useState(true);
+  const [enableDefense, setDefense] = useState(true);
+  const [networkInterface, setInterface] = useState("");
+  const [feedback, setFeedback] = useState<"copied" | "manual" | null>(null);
+  const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-    };
-  }, []);
-
-  const installOptions = {
-    enableCapture,
-    networkInterface,
-    enableDefense,
-    forceEnroll,
-  };
-
-  const command =
-    mode === "bundle"
-      ? buildLinuxBundleCommand({ controllerUrl, nodeId, bundleInfo, options: installOptions })
-      : buildDevUvCommand({ controllerUrl, nodeId, token, options: installOptions });
-
-  const downloadPath = bundleInfo?.download_path || "/api/v1/system/agent-bundle/download";
-  const isLoopbackUrl = isLoopbackControllerUrl(controllerUrl);
-
-  const copyText = async (value: string, target: "command" | "token") => {
+    if (!expiresAt) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 10000);
+    return () => window.clearInterval(timer);
+  }, [expiresAt]);
+  if (bundleLoading) return <p>Đang kiểm tra gói Agent…</p>;
+  const problem = agentSetupError(controllerUrl, bundleInfo);
+  if (problem) return <p role="alert" className="form-error">{problem}</p>;
+  if (expiresAt && Date.parse(expiresAt) <= now) {
+    return <p role="alert" className="form-error">Lệnh đã hết hạn. Mở chi tiết máy chủ để tạo lệnh mới.</p>;
+  }
+  const invalid = enableCapture && !!networkInterface.trim() && !/^[a-zA-Z0-9_.:-]{1,15}$/.test(networkInterface.trim());
+  const command = buildLinuxBundleCommand({
+    nodeId, controllerUrl, token, bundleInfo, options: { enableCapture, enableDefense, networkInterface },
+  });
+  const copy = async () => {
     try {
-      await navigator.clipboard.writeText(value);
-      setCopyError(null);
-      setCopiedTarget(target);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(command);
+      } else {
+        const field = document.createElement("textarea");
+        field.value = command;
+        field.style.cssText = "position:fixed;opacity:0;top:0;left:0";
+        const button = document.activeElement;
+        document.body.appendChild(field);
+        try {
+          field.select();
+          if (!document.execCommand("copy")) throw new Error();
+        } finally {
+          field.remove();
+          if (button instanceof HTMLElement) button.focus();
+        }
       }
-      copyTimerRef.current = window.setTimeout(() => {
-        setCopiedTarget(null);
-        copyTimerRef.current = null;
-      }, 2000);
+      setFeedback("copied");
     } catch {
-      setCopyError("Không truy cập được clipboard. Chọn nội dung bên dưới để sao chép thủ công.");
+      setFeedback("manual");
     }
   };
-
   return (
-    <div className="agent-install-section">
-      {onControllerUrlChange && (
-        <div className="form-group">
-          <label htmlFor={`${id}-controller-url`}>Controller URL cho máy Linux</label>
-          <input
-            id={`${id}-controller-url`}
-            className="form-input font-mono"
-            type="url"
-            value={controllerUrl}
-            onChange={(event) => onControllerUrlChange(event.target.value)}
-            required
-          />
-          <small className="field-hint">
-            Đổi sang IP LAN của máy Controller nếu cài Agent từ máy chủ Linux khác.
-          </small>
-        </div>
-      )}
-
-      {isLoopbackUrl && (
-        <p className="field-hint install-bundle-warning" role="status">
-          Cảnh báo Multi-Host: Controller URL đang trỏ về <code className="font-mono">localhost</code> / loopback. Nếu chạy lệnh này trên VM hoặc máy Linux khác, hãy đổi sang IP LAN hoặc Tailscale (<code className="font-mono">100.x.y.z</code>) của máy Controller.
-        </p>
-      )}
-
-      <div
-        className="lb-algo-segmented lb-algo-segmented-full install-mode-tabs"
-        role="tablist"
-        aria-label="Phương thức cài đặt Agent"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "bundle"}
-          className={mode === "bundle" ? "active" : ""}
-          onClick={() => setMode("bundle")}
-        >
-          Cài chuẩn Linux (systemd)
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "dev"}
-          className={mode === "dev" ? "active" : ""}
-          onClick={() => setMode("dev")}
-        >
-          Chạy nhanh (uv run)
-        </button>
+    <div className="sx-install">
+      <div className="sx-enroll-note">
+        <strong><Terminal size={16} /> Linux · systemd</strong>
+        <p>Dán lệnh vào terminal trên máy mới và nhập mật khẩu sudo khi được hỏi. Cần có Python 3, uv và curl.</p>
+        <p>Controller <code>{controllerUrl}</code></p>
+        {(enableCapture || enableDefense) && <p>Gói cần thêm · {[enableCapture && "libpcap", enableDefense && "nftables"].filter(Boolean).join(", ")}</p>}
+        <details>
+          <summary>Tùy chọn giám sát và bảo vệ</summary>
+          <label><input type="checkbox" checked={enableCapture} onChange={e => { setCapture(e.target.checked); setFeedback(null); }} /> Giám sát mạng (cần libpcap)</label>
+          {enableCapture && <label htmlFor={id}>Giao diện mạng
+            <input id={id} className="form-input" value={networkInterface} placeholder="Tự động" aria-invalid={invalid}
+              onChange={e => { setInterface(e.target.value); setFeedback(null); }} />
+          </label>}
+          {invalid && <span role="alert" className="form-error">Tên giao diện mạng không hợp lệ.</span>}
+          <label><input type="checkbox" checked={enableDefense} onChange={e => { setDefense(e.target.checked); setFeedback(null); }} /> Bật tường lửa (cần nftables)</label>
+        </details>
       </div>
-
-      <div className="install-level2-options" role="group" aria-label="Tùy chọn bảo vệ Level-2">
-        <div className="install-level2-title">
-          <Shield size={14} aria-hidden="true" />
-          <span>Cấu hình Multi-Host thực tế (M2 + M7)</span>
-        </div>
-        <div className="install-level2-toggles">
-          <label className="install-checkbox-label">
-            <input
-              type="checkbox"
-              checked={enableCapture}
-              onChange={(e) => setEnableCapture(e.target.checked)}
-            />
-            <span>Bật bắt gói mạng Scapy (<code className="font-mono">CAP_NET_RAW</code>)</span>
-          </label>
-          <label className="install-checkbox-label">
-            <input
-              type="checkbox"
-              checked={enableDefense}
-              onChange={(e) => setEnableDefense(e.target.checked)}
-            />
-            <span>Bật tường lửa <code className="font-mono">nftables</code> (<code className="font-mono">CAP_NET_ADMIN</code>)</span>
-          </label>
-          {mode === "bundle" && (
-            <label className="install-checkbox-label">
-              <input
-                type="checkbox"
-                checked={forceEnroll}
-                onChange={(e) => setForceEnroll(e.target.checked)}
-              />
-              <span>Ghi đè danh tính cũ (<code className="font-mono">--force</code> khi đăng ký lại)</span>
-            </label>
-          )}
-        </div>
-        {enableCapture && (
-          <div className="install-iface-group">
-            <label htmlFor={`${id}-net-iface`}>Card mạng lắng nghe (tùy chọn)</label>
-            <div className="install-iface-row">
-              <input
-                id={`${id}-net-iface`}
-                className="form-input font-mono"
-                type="text"
-                maxLength={15}
-                placeholder="Tự động nhận diện (hoặc nhập tailscale0, ens33...)"
-                value={networkInterface}
-                onChange={(e) => setNetworkInterface(e.target.value)}
-                aria-describedby={`${id}-net-iface-hint`}
-              />
-              <div className="iface-chip-row" role="group" aria-label="Gợi ý card mạng phổ biến">
-                {COMMON_IFACES.map((iface) => (
-                  <button
-                    key={iface}
-                    type="button"
-                    className={`iface-chip font-mono ${networkInterface.trim() === iface ? "active" : ""}`}
-                    onClick={() =>
-                      setNetworkInterface((prev) => (prev.trim() === iface ? "" : iface))
-                    }
-                  >
-                    {iface}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <small id={`${id}-net-iface-hint`} className="field-hint">
-              Nếu kiểm thử qua mạng Tailscale (<code className="font-mono">100.x.y.z</code>), chọn{" "}
-              <code className="font-mono">tailscale0</code>; mạng LAN/VMware kiểm tra bằng{" "}
-              <code className="font-mono">ip -br addr</code>.
-            </small>
-          </div>
-        )}
-      </div>
-
-      {copyError && (
-        <p className="form-error" role="alert">
-          {copyError}
-        </p>
-      )}
-
-      {mode === "bundle" ? (
-        <div className="install-mode-panel" role="tabpanel" aria-label="Cài chuẩn Linux">
-          {bundleLoading ? (
-            <p className="field-hint">Đang kiểm tra gói cài đặt Agent trên Controller…</p>
-          ) : bundleInfo?.available && bundleInfo.filename ? (
-            <div className="bundle-meta-bar">
-              <div className="bundle-meta-info">
-                <span className="bundle-meta-title font-mono">
-                  {bundleInfo.filename}
-                </span>
-                <span className="bundle-meta-sub font-mono">
-                  {formatBundleSize(bundleInfo.size_bytes)}
-                  {bundleInfo.sha256 ? ` · sha256:${bundleInfo.sha256.slice(0, 12)}…` : ""}
-                </span>
-              </div>
-              <a
-                className="btn btn-outline btn-sm"
-                href={downloadPath}
-                download={bundleInfo.filename}
-              >
-                <Download size={14} />
-                Tải gói .tar.gz
-              </a>
-            </div>
-          ) : bundleInfo && !bundleInfo.available ? (
-            <p className="field-hint install-bundle-warning">
-              Controller chưa có sẵn gói bundle. Chạy{" "}
-              <code className="font-mono">uv run python scripts/build_agent_bundle.py --allow-existing</code>{" "}
-              trên Controller hoặc dùng tab “Chạy nhanh (uv run)”.
-            </p>
-          ) : null}
-
-          <p className="text-body">
-            Chạy trên máy Linux (đã cài <code className="font-mono">uv</code>, <code className="font-mono">curl</code> và <code className="font-mono">systemd</code>). Token có hiệu lực 24 giờ:
-          </p>
-          <div className="code-box">
-            <pre>{command}</pre>
-          </div>
-          <div className="install-actions-row">
-            <button
-              type="button"
-              className="btn btn-outline"
-              onClick={() => void copyText(command, "command")}
-            >
-              {copiedTarget === "command" ? <Check size={15} /> : <Copy size={15} />}
-              {copiedTarget === "command" ? "Đã sao chép lệnh" : "Sao chép lệnh cài đặt"}
-            </button>
-          </div>
-
-          <div className="install-token-panel">
-            <div className="install-token-header">
-              <span>Token đăng ký 1 lần (dán khi <code className="font-mono">manage.py enroll</code> hỏi)</span>
-              <button
-                type="button"
-                className="btn btn-outline btn-sm"
-                aria-label="Sao chép token đăng ký"
-                onClick={() => void copyText(token, "token")}
-              >
-                {copiedTarget === "token" ? <Check size={14} /> : <Copy size={14} />}
-                {copiedTarget === "token" ? "Đã sao chép token" : "Sao chép token"}
-              </button>
-            </div>
-            <div className="code-box install-token-box">
-              <code className="font-mono">{token}</code>
-            </div>
-          </div>
-        </div>
-      ) : (
-        <div className="install-mode-panel" role="tabpanel" aria-label="Chạy nhanh uv run">
-          <p className="text-body install-dev-lead">
-            <Terminal size={15} aria-hidden="true" />
-            <span>
-              Dùng trên máy thử nghiệm đã clone sẵn mã nguồn SentinelX và cài{" "}
-              <code className="font-mono">uv</code>:
-            </span>
-          </p>
-          <div className="code-box">
-            <pre>{command}</pre>
-          </div>
-          <div className="install-actions-row">
-            <button
-              type="button"
-              className="btn btn-outline"
-              onClick={() => void copyText(command, "command")}
-            >
-              {copiedTarget === "command" ? <Check size={15} /> : <Copy size={15} />}
-              {copiedTarget === "command" ? "Đã sao chép lệnh" : "Sao chép lệnh chạy Agent"}
-            </button>
-          </div>
-        </div>
+      <p>Lệnh chứa mã đăng ký riêng, dùng một lần {expiresAt ? `trước ${new Date(expiresAt).toLocaleString("vi-VN")}` : "trong 1 giờ"}. Chỉ dán trên máy cần thêm.</p>
+      <button className="btn btn-primary" disabled={invalid} type="button" onClick={copy}>
+        {feedback === "copied" ? <><Check size={16} /> Đã sao chép lệnh</> : <><Copy size={16} /> Sao chép lệnh cài đặt</>}
+      </button>
+      {feedback === "manual" && !invalid && (
+        <label>Trình duyệt chặn sao chép. Chọn lệnh bên dưới và nhấn Ctrl+C.
+          <textarea readOnly rows={4} className="form-input font-mono" value={command} onFocus={e => e.target.select()} />
+        </label>
       )}
     </div>
   );

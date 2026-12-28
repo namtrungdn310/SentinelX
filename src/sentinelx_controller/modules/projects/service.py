@@ -13,6 +13,7 @@ from sentinelx_common.contracts.projects import (
     ProjectUpdateRequest,
 )
 from sentinelx_common.utils.urls import canonical_endpoint
+from sentinelx_controller.infrastructure.realtime.publisher import CommittedPublisher
 from sentinelx_controller.modules.projects.models import ProjectModel
 from sentinelx_controller.modules.projects.repository import ProjectRepository
 
@@ -20,9 +21,22 @@ from sentinelx_controller.modules.projects.repository import ProjectRepository
 class ProjectService:
     """Business logic for Project management."""
 
-    def __init__(self, repository: ProjectRepository, default_lb_url: str | None = None) -> None:
+    def __init__(
+        self,
+        repository: ProjectRepository,
+        default_lb_url: str | None = None,
+        *,
+        allow_custom_lb_urls: bool = False,
+        publisher: CommittedPublisher | None = None,
+    ) -> None:
+        self._publisher = publisher
+        self._allow_custom_lb_urls = allow_custom_lb_urls
         self._repo = repository
         self._default_lb_url = canonical_endpoint(default_lb_url) if default_lb_url else None
+
+    def log_change(self, project_id: str, message: str, node_id: str | None = None) -> None:
+        if self._publisher:
+            self._publisher.administration(project_id, message, node_id)
 
     async def commit_changes(self) -> None:
         """Explicit operator boundary: desired state must commit before remote side effects."""
@@ -39,6 +53,22 @@ class ProjectService:
         if model is not None and not self._to_response(model).load_balancer.enabled:
             model.lb_endpoint = None
             await self._repo.save(model)
+
+    def _check_lb_settings(
+        self, config: ProjectLBConfigContract, current: ProjectLBConfigContract | None = None
+    ) -> None:
+        # Validate writes only so a legacy configuration can still be read and corrected.
+        path = config.health_path
+        if (
+            not path.startswith("/")
+            or path.startswith("//")
+            or any(c in "\\#" or c.isspace() or ord(c) < 32 or ord(c) == 127 for c in path)
+        ):
+            raise HTTPException(422, "Đường dẫn kiểm tra phải có dạng /health.")
+        if self._default_lb_url and not self._allow_custom_lb_urls:
+            previous = current.lb_url if current else None
+            if (config.lb_url or self._default_lb_url) != (previous or self._default_lb_url):
+                raise HTTPException(403, "Địa chỉ bộ cân bằng tải do hệ thống quản lý.")
 
     async def _endpoint(
         self, config: ProjectLBConfigContract, project_id: uuid.UUID | None = None
@@ -72,6 +102,7 @@ class ProjectService:
         description = (
             request.description.strip() or None if request.description is not None else None
         )
+        self._check_lb_settings(lb_cfg)
         endpoint = await self._endpoint(lb_cfg)
         try:
             model = await self._repo.create(
@@ -97,6 +128,13 @@ class ProjectService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Project '{project_id_str}' not found",
             )
+        previous = self._to_response(model)
+        if request.load_balancer is not None:
+            current = previous.load_balancer
+            expected = request.expected_load_balancer
+            if expected is not None and expected != current:
+                raise HTTPException(409, "Cấu hình cân bằng tải đã thay đổi. Hãy tải bản mới.")
+            self._check_lb_settings(request.load_balancer, current)
         if request.name is not None:
             cleaned_name = request.name.strip()
             if not cleaned_name:
@@ -137,7 +175,20 @@ class ProjectService:
             saved = await self._repo.save(model)
         except IntegrityError as error:
             raise HTTPException(409, "Project name or LB endpoint is already in use") from error
-        return self._to_response(saved)
+        result = self._to_response(saved)
+        if (previous.name, previous.description) != (result.name, result.description):
+            self.log_change(result.project_id, "Đã cập nhật thông tin dự án")
+        old, new = previous.load_balancer, result.load_balancer
+        if new != old:
+            changes = []
+            if new.enabled != old.enabled:
+                changes.append("bật LB" if new.enabled else "tắt LB")
+            if new.algorithm != old.algorithm:
+                algorithm = "Round Robin" if new.algorithm == "round_robin" else "Least In-Flight"
+                changes.append(f"đổi thuật toán sang {algorithm}")
+            summary = ", ".join(changes) or "cập nhật thông số LB"
+            self.log_change(result.project_id, f"Đã lưu cấu hình · {summary}")
+        return result
 
     async def get_telemetry_settings(self, project_id_str: str) -> dict[str, str] | None:
         """Read persisted project-level telemetry preset metadata."""

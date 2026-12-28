@@ -68,6 +68,28 @@ class DetectionRepository:
         await self._session.flush()
         return models
 
+    async def journal_page(
+        self,
+        node_ids: list[uuid.UUID],
+        limit: int,
+        since: datetime | None,
+        before: tuple[datetime, uuid.UUID] | None,
+    ) -> Sequence[DetectionEventModel]:
+        event = DetectionEventModel
+        query = select(event).where(event.node_id.in_(node_ids))
+        if since:
+            query = query.where(event.detected_at >= since)
+        if before:
+            instant, key = before
+            query = query.where(
+                (event.detected_at < instant) | ((event.detected_at == instant) & (event.id < key))
+            )
+        return (
+            await self._session.scalars(
+                query.order_by(event.detected_at.desc(), event.id.desc()).limit(limit)
+            )
+        ).all()
+
     async def query_events(
         self,
         node_id: uuid.UUID | None = None,

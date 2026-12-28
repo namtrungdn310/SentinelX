@@ -48,7 +48,12 @@ class ControllerClient:
         if self._session is None or (
             isinstance(self._session, aiohttp.ClientSession) and self._session.closed
         ):
-            self._session = aiohttp.ClientSession(timeout=self._timeout)
+            # Uvicorn closes idle connections at 5s, the same cadence as normal
+            # telemetry. Retire sockets early so POSTs do not race that close.
+            self._session = aiohttp.ClientSession(
+                timeout=self._timeout,
+                connector=aiohttp.TCPConnector(keepalive_timeout=3.0),
+            )
             self._owns_session = True
         return self._session
 
@@ -127,6 +132,9 @@ class ControllerClient:
         session = await self._get_session()
 
         payload = request.model_dump(mode="json")
+        for sample in payload["samples"]:
+            if sample["service_memory"] is None:
+                del sample["service_memory"]
         logger.debug(
             "Sending metric batch to %s (sequence=%d, count=%d)",
             url,

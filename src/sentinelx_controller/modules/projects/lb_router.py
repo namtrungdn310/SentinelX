@@ -3,6 +3,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
+from fastapi.responses import StreamingResponse
 
 from sentinelx_common.contracts.projects import (
     LBAlgorithmUpdateRequest,
@@ -12,6 +13,7 @@ from sentinelx_common.contracts.projects import (
     ProjectResponse,
     ProjectUpdateRequest,
 )
+from sentinelx_controller.infrastructure.realtime.publisher import notify_change
 from sentinelx_controller.modules.nodes.dependencies import get_node_service
 from sentinelx_controller.modules.nodes.service import NodeService
 from sentinelx_controller.modules.projects.lb_coordinator import ProjectLBCoordinator
@@ -38,6 +40,7 @@ def get_lb_coordinator(
     "/{project_id}",
     response_model=ProjectResponse,
     summary="Update project metadata and optional Load Balancer configuration",
+    dependencies=[Depends(notify_change("inventory"))],
 )
 async def update_project(
     project_id: str,
@@ -48,6 +51,8 @@ async def update_project(
     updated = await project_service.update_project(project_id, request)
     if request.load_balancer is not None or updated.load_balancer.enabled:
         await coordinator.sync_project_lb(project_id)
+        # A successful disable releases the endpoint during reconciliation.
+        return await project_service.get_project(project_id)
     return updated
 
 
@@ -63,10 +68,23 @@ async def get_project_lb_status(
     return await coordinator.get_status(project_id)
 
 
+@router.get("/{project_id}/load-balancer/traffic", response_class=StreamingResponse)
+async def stream_project_lb_traffic(
+    project_id: str,
+    coordinator: Annotated[ProjectLBCoordinator, Depends(get_lb_coordinator)],
+) -> StreamingResponse:
+    return StreamingResponse(
+        await coordinator.traffic_stream(project_id),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
 @router.put(
     "/{project_id}/load-balancer",
     response_model=ProjectLBStatusResponse,
     summary="Enable/configure Load Balancer for a project and sync pool",
+    dependencies=[Depends(notify_change("inventory"))],
 )
 async def update_project_lb_config(
     project_id: str,
@@ -82,6 +100,7 @@ async def update_project_lb_config(
     "/{project_id}/load-balancer/algorithm",
     response_model=ProjectLBStatusResponse,
     summary="Switch Load Balancer algorithm for a project",
+    dependencies=[Depends(notify_change("inventory"))],
 )
 async def switch_project_lb_algorithm(
     project_id: str,
@@ -95,6 +114,7 @@ async def switch_project_lb_algorithm(
     "/{project_id}/load-balancer/sync",
     response_model=ProjectLBStatusResponse,
     summary="Push project backend pool and LB config to sentinelx_lb",
+    dependencies=[Depends(notify_change("lb"))],
 )
 async def sync_project_lb(
     project_id: str,
@@ -107,6 +127,7 @@ async def sync_project_lb(
     "/{project_id}/load-balancer/backends/{node_id}/state",
     response_model=ProjectLBStatusResponse,
     summary="Manually enable or drain/disable an upstream backend node in sentinelx_lb",
+    dependencies=[Depends(notify_change("lb"))],
 )
 async def set_project_lb_backend_state(
     project_id: str,

@@ -105,6 +105,7 @@ class LBSettings(BaseSettings):
         default=None,
         description="Optional bearer token protecting /lb/admin/* control endpoints",
     )
+    ingress_token: str | None = Field(default=None, min_length=32, repr=False)
     log_level: str = Field(default="INFO", description="Logging level")
 
     @field_validator("backends", mode="before")

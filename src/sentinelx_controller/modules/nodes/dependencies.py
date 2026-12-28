@@ -26,5 +26,5 @@ def get_node_service(
         project_service,
         AgentEnrollmentRepository(session),
         realtime_hub=realtime_hub,
-        publisher=CommittedPublisher(background_tasks, realtime_hub),
+        publisher=CommittedPublisher(background_tasks, realtime_hub, session),
     )

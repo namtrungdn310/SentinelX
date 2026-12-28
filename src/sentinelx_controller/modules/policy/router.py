@@ -18,6 +18,11 @@ from sentinelx_common.contracts.policy import (
     PolicyEvaluationResult,
 )
 from sentinelx_controller.infrastructure.database.session import get_db_session
+from sentinelx_controller.infrastructure.realtime.publisher import (
+    CommittedPublisher,
+    get_publisher,
+    notify_change,
+)
 from sentinelx_controller.modules.policy.engine import PolicyEngine
 from sentinelx_controller.modules.policy.repository import PolicyRepository
 from sentinelx_controller.modules.policy.service import (
@@ -30,6 +35,7 @@ router = APIRouter(tags=["policy"])
 
 def get_policy_service(
     request: Request,
+    publisher: Annotated[CommittedPublisher, Depends(get_publisher)],
     session: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
     engine: Annotated[PolicyEngine, Depends(get_policy_engine)],
 ) -> PolicyService:
@@ -37,6 +43,7 @@ def get_policy_service(
     repo = PolicyRepository(session)
     return PolicyService(
         repository=repo,
+        publisher=publisher,
         engine=engine,
         protected_cidrs=request.app.state.settings.safety.protected_cidrs,
     )
@@ -60,6 +67,7 @@ async def list_decisions(
     response_model=DefensePolicyResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Create a new defense policy for a project",
+    dependencies=[Depends(notify_change("policies"))],
 )
 async def create_policy(
     project_id: str,
@@ -75,6 +83,7 @@ async def create_policy(
     response_model=DefensePolicyListResponse,
     status_code=status.HTTP_200_OK,
     summary="Idempotently seed default defense policies for a project",
+    dependencies=[Depends(notify_change("policies"))],
 )
 async def seed_default_policies(
     project_id: str,
@@ -117,6 +126,7 @@ async def get_policy(
     response_model=DefensePolicyResponse,
     status_code=status.HTTP_200_OK,
     summary="Update a defense policy",
+    dependencies=[Depends(notify_change("policies"))],
 )
 async def update_policy(
     policy_id: str,
@@ -131,6 +141,7 @@ async def update_policy(
     "/defense-policies/{policy_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Delete a defense policy",
+    dependencies=[Depends(notify_change("policies"))],
 )
 async def delete_policy(
     policy_id: str,
@@ -148,6 +159,7 @@ async def delete_policy(
     response_model=IPWhitelistResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Add an IP or CIDR to project whitelist",
+    dependencies=[Depends(notify_change("policies"))],
 )
 async def create_whitelist(
     project_id: str,
@@ -176,6 +188,7 @@ async def list_whitelist(
     "/ip-whitelist/{whitelist_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Delete an IP whitelist entry",
+    dependencies=[Depends(notify_change("policies"))],
 )
 async def delete_whitelist(
     whitelist_id: str,

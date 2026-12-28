@@ -19,6 +19,8 @@ from sentinelx_common.contracts.agents import (
 from sentinelx_common.contracts.defense import AgentCommandContract
 from sentinelx_common.contracts.nodes import (
     NodeLBRoleType,
+    NodeProvisionRequest,
+    NodeProvisionResponse,
     NodeRegisterRequest,
     NodeResponse,
     NodeStatus,
@@ -90,6 +92,7 @@ class NodeService:
         node: NodeModel,
         node_status: NodeStatus,
         *,
+        previous_status: NodeStatus,
         timestamp: datetime,
     ) -> None:
         msg = RealtimeMessage(
@@ -98,7 +101,10 @@ class NodeService:
                 "node_id": str(node.id),
                 "project_id": str(node.project_id),
                 "hostname": node.hostname,
+                "ip_address": self._preferred_ip(node),
+                "os_info": node.os_info,
                 "status": node_status.value,
+                "previous_status": previous_status.value,
                 "agent_capabilities": node.agent_capabilities or {},
                 "last_seen": ensure_utc(node.last_seen_at).isoformat()
                 if node.last_seen_at
@@ -106,6 +112,9 @@ class NodeService:
             },
             timestamp=timestamp,
         )
+        await self._publish(msg)
+
+    async def _publish(self, msg: RealtimeMessage) -> None:
         if self._publisher is not None:
             self._publisher.enqueue(msg)
         elif self._realtime_hub is not None:
@@ -141,7 +150,39 @@ class NodeService:
             lb_backend_port=request.lb_backend_port,
             lb_health_path=request.lb_health_path,
         )
-        proj_settings = await self._project_service.get_telemetry_settings(request.project_id)
+        await self._check_backend(node)
+        await self._apply_project_settings(node)
+        return self._to_response(node)
+
+    async def _check_backend(self, node: NodeModel) -> None:
+        target = node.lb_backend_ip or node.ip_address
+        if node.lb_role == "lb_backend" and target:
+            if await self._node_repo.backend_exists(node, target):
+                raise HTTPException(409, "Backend IP and port already selected for another node")
+
+    async def provision_node(self, request: NodeProvisionRequest) -> NodeProvisionResponse:
+        """Create a pending host and its one-use credential in one transaction."""
+        await self._project_service.get_project(request.project_id)
+        node_id = uuid.uuid4()
+        node = await self._node_repo.create(
+            project_id=uuid.UUID(request.project_id),
+            hostname=f"pending-{node_id.hex[:8]}",
+            ip_address=None,
+            node_id=node_id,
+        )
+        node.display_name = request.display_name
+        await self._apply_project_settings(node)
+        token = await self.create_enrollment_token(
+            str(node_id), EnrollmentTokenCreateRequest(expires_in_hours=1)
+        )
+        return NodeProvisionResponse(
+            node=self._to_response(node),
+            enrollment_token=token.enrollment_token,
+            expires_at=token.expires_at,
+        )
+
+    async def _apply_project_settings(self, node: NodeModel) -> None:
+        proj_settings = await self._project_service.get_telemetry_settings(str(node.project_id))
         if (
             isinstance(proj_settings, dict)
             and proj_settings.get("active_profile") in _VALID_PROFILES
@@ -150,7 +191,11 @@ class NodeService:
             caps["settings"] = dict(proj_settings)
             node.agent_capabilities = caps
             await self._node_repo.save(node)
-        return self._to_response(node)
+
+    @staticmethod
+    def _preferred_ip(node: NodeModel) -> str | None:
+        addresses = (node.agent_capabilities or {}).get("addresses", [])
+        return node.ip_address or (addresses[0] if addresses else None)
 
     async def update_node(
         self,
@@ -174,6 +219,14 @@ class NodeService:
                 detail=f"Node '{node_id_str}' not found",
             )
 
+        if (node.ip_address is None or node.status != NodeStatus.UNENROLLED.value) and (
+            (request.ip_address is not None and request.ip_address != node.ip_address)
+            or (request.hostname is not None and request.hostname != node.hostname)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Hostname and IP are read-only after Agent enrollment",
+            )
         if request.ip_address is not None and request.ip_address != node.ip_address:
             conflict = await self._node_repo.get_by_ip_in_project(
                 node.project_id, request.ip_address
@@ -190,6 +243,20 @@ class NodeService:
             node.hostname = request.hostname.strip()
         if request.os_info is not None:
             node.os_info = request.os_info.strip() or None
+        if request.lb_backend_ip is not None or request.lb_role == "lb_backend":
+            if (request.lb_role or node.lb_role) != "lb_backend":
+                raise HTTPException(422, "Select the backend role before setting a destination")
+            addresses = (node.agent_capabilities or {}).get("addresses")
+            if addresses is None:
+                addresses = [node.ip_address] if node.ip_address else []
+            target = request.lb_backend_ip or node.lb_backend_ip or node.ip_address
+            if not target or target not in addresses:
+                raise HTTPException(422, "Choose an address reported by this Agent")
+            if node.ip_address is None and self._effective_status(node) != NodeStatus.ONLINE:
+                raise HTTPException(409, "Wait until the Agent is online")
+            node.lb_backend_ip = target if target != node.ip_address else None
+        elif request.lb_role == "standalone":
+            node.lb_backend_ip = None
         if request.lb_role is not None:
             node.lb_role = request.lb_role
         if request.lb_backend_port is not None:
@@ -197,7 +264,28 @@ class NodeService:
         if request.lb_health_path is not None:
             node.lb_health_path = request.lb_health_path.strip() or None
 
+        if request.model_fields_set & {
+            "lb_role", "lb_backend_ip", "lb_backend_port", "ip_address"
+        }:
+            await self._check_backend(node)
+        renamed = (
+            "display_name" in request.model_fields_set and node.display_name != request.display_name
+        )
+        if renamed:
+            node.display_name = request.display_name
         await self._node_repo.save(node)
+        if renamed:
+            await self._publish(
+                RealtimeMessage(
+                    event=RealtimeEventType.NODE_RENAMED.value,
+                    data={
+                        "node_id": str(node.id),
+                        "project_id": str(node.project_id),
+                        "display_name": node.display_name,
+                    },
+                    timestamp=datetime.now(UTC),
+                )
+            )
         return self._to_response(node)
 
     async def delete_node(self, node_id_str: str) -> NodeResponse:
@@ -277,6 +365,9 @@ class NodeService:
                 detail=f"Node '{node_id_str}' not found",
             )
 
+        if node.ip_address is None:
+            await self._node_repo.lock_node(n_uuid)
+            await repo.revoke_pending(n_uuid)
         raw_token = f"sx_enroll_{secrets.token_urlsafe(32)}"
         expires_at = datetime.now(UTC) + timedelta(hours=request.expires_in_hours)
 
@@ -285,7 +376,7 @@ class NodeService:
             token=raw_token,
             expires_at=expires_at,
         )
-        return self._to_token_response(record)
+        return self._to_token_response(record, reveal=True)
 
     async def revoke_enrollment_token(
         self,
@@ -404,15 +495,21 @@ class NodeService:
             hostname=request.hostname,
             os_info=request.os_info,
         )
+        previous = self._effective_status(node, now=now)
         await self._node_repo.record_heartbeat(node_id=n_uuid, last_seen_at=now)
         hw = self._sanitize_hardware(request.hardware_info)
-        if hw is not None:
+        if hw is not None or request.addresses is not None:
             caps = dict(node.agent_capabilities or {})
-            caps["hardware"] = hw
+            if hw is not None:
+                caps["hardware"] = hw
+            if request.addresses is not None:
+                caps["addresses"] = list(dict.fromkeys(request.addresses))
             node.agent_capabilities = caps
             await self._node_repo.save(node)
 
-        await self._broadcast_node_status(node, NodeStatus.ONLINE, timestamp=now)
+        await self._broadcast_node_status(
+            node, NodeStatus.ONLINE, previous_status=previous, timestamp=now
+        )
 
         return AgentEnrollResponse(
             agent_id=str(agent_id),
@@ -462,7 +559,13 @@ class NodeService:
             "executor_mode": request.executor_mode,
             "supported_actions": request.supported_actions,
         }
+        if request.running_cadence is not None:
+            new_caps["running_cadence"] = request.running_cadence.model_dump(mode="json")
         saved_settings = existing_caps.get("settings")
+        if request.addresses is not None:
+            new_caps["addresses"] = list(dict.fromkeys(request.addresses))
+        elif "addresses" in existing_caps:
+            new_caps["addresses"] = existing_caps["addresses"]
         if request.runtime_status is not None:
             new_caps["runtime_status"] = request.runtime_status.model_dump(mode="json")
         if isinstance(saved_settings, dict):
@@ -474,7 +577,9 @@ class NodeService:
         await self._node_repo.save(node)
 
         if prev_effective != NodeStatus.ONLINE or existing_caps != new_caps:
-            await self._broadcast_node_status(node, NodeStatus.ONLINE, timestamp=now)
+            await self._broadcast_node_status(
+                node, NodeStatus.ONLINE, previous_status=prev_effective, timestamp=now
+            )
 
         profile = saved_settings.get("active_profile") if isinstance(saved_settings, dict) else None
         cadence = _PROFILE_CADENCE.get(str(profile))
@@ -507,9 +612,7 @@ class NodeService:
 
     async def get_project_settings(self, project_id_str: str) -> ProjectSettingsResponse:
         """Read persisted telemetry profile settings for a project and its nodes."""
-        await self._project_service.get_project(project_id_str)
-        p_uuid = uuid.UUID(project_id_str)
-        nodes = await self._node_repo.list_by_project(p_uuid)
+        project = await self._project_service.get_project(project_id_str)
         best_profile: TelemetryProfileType = "balanced"
         best_updated_at: datetime | None = None
         best_updated_by = "system"
@@ -525,32 +628,10 @@ class NodeService:
                 except ValueError:
                     best_updated_at = None
 
-        for node in nodes:
-            caps = node.agent_capabilities or {}
-            settings = caps.get("settings") if isinstance(caps, dict) else None
-            if not isinstance(settings, dict):
-                continue
-            prof = settings.get("active_profile")
-            if prof not in _VALID_PROFILES:
-                continue
-            raw_ts = settings.get("updated_at")
-            try:
-                ts = (
-                    ensure_utc(datetime.fromisoformat(raw_ts))
-                    if isinstance(raw_ts, str)
-                    else ensure_utc(node.created_at)
-                )
-            except ValueError:
-                ts = ensure_utc(node.created_at)
-            if best_updated_at is None or ts >= best_updated_at:
-                best_updated_at = ts
-                best_profile = cast(TelemetryProfileType, prof)
-                best_updated_by = str(settings.get("updated_by") or "admin@sentinelx.com")
-
         return ProjectSettingsResponse(
             project_id=project_id_str,
             active_profile=best_profile,
-            updated_at=best_updated_at or datetime.now(UTC),
+            updated_at=best_updated_at or project.created_at,
             updated_by=best_updated_by,
         )
 
@@ -672,7 +753,12 @@ class NodeService:
             ):
                 node.status = NodeStatus.OFFLINE.value
                 await self._node_repo.save(node)
-                await self._broadcast_node_status(node, NodeStatus.OFFLINE, timestamp=current_time)
+                await self._broadcast_node_status(
+                    node,
+                    NodeStatus.OFFLINE,
+                    previous_status=NodeStatus.ONLINE,
+                    timestamp=current_time,
+                )
                 transitioned.append(str(node.id))
         return transitioned
 
@@ -686,7 +772,9 @@ class NodeService:
             node_id=str(model.id),
             project_id=str(model.project_id),
             hostname=model.hostname,
-            ip_address=model.ip_address,
+            display_name=model.display_name,
+            ip_address=cls._preferred_ip(model),
+            lb_backend_ip=model.lb_backend_ip,
             status=effective_status,
             os_info=model.os_info,
             lb_role=lb_role,
@@ -698,11 +786,13 @@ class NodeService:
         )
 
     @staticmethod
-    def _to_token_response(model: AgentEnrollmentModel) -> EnrollmentTokenResponse:
+    def _to_token_response(
+        model: AgentEnrollmentModel, *, reveal: bool = False
+    ) -> EnrollmentTokenResponse:
         return EnrollmentTokenResponse(
             token_id=str(model.id),
             node_id=str(model.node_id),
-            enrollment_token=model.enrollment_token,
+            enrollment_token=model.enrollment_token if reveal else "",
             status=EnrollmentStatus(model.status),
             expires_at=ensure_utc(model.expires_at),
             enrolled_at=ensure_utc(model.enrolled_at) if model.enrolled_at else None,

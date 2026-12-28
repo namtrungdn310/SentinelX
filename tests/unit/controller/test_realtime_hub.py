@@ -94,5 +94,6 @@ async def test_realtime_hub_broadcast_timeout_prunes_slow_connection() -> None:
     )
 
     delivered = await hub.broadcast(msg)
+    slow_ws.close.assert_awaited_once_with(code=1013)
     assert delivered == 0
     assert hub.connection_count == 0

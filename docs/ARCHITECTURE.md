@@ -115,12 +115,21 @@ flowchart TD
 - Controller lưu cấu hình LB theo từng project tại `projects.lb_config` (JSONB) và vai trò từng node tại `nodes.lb_role` (`standalone` | `lb_backend`), `lb_backend_port`, `lb_health_path`.
 - Khi project bật LB hoặc thay đổi node/algorithm/backend state, `ProjectLBCoordinator` đẩy cấu hình trực tiếp xuống `sentinelx_lb` qua các endpoint `/lb/admin/*` có xác thực token `SENTINELX_LB_ADMIN_TOKEN`.
 - Trạng thái định tuyến tách bạch: **sức khỏe thực (`is_healthy`)** do LB tự probe `/health`, và **bật/tắt quản trị (`admin_enabled`)** do Controller/Dashboard điều khiển (Drain thủ công).
+- Máy mới vào nhóm có kiểm tra sức khỏe sẽ ở trạng thái `checking` cho đến lần kiểm tra đầu tiên. Thành công thì máy có thể nhận tải ngay. Nếu lần đầu thất bại, máy cần đủ số lần thành công liên tiếp theo ngưỡng phục hồi.
+- Tạm rút ngăn yêu cầu mới, cho phép yêu cầu đang xử lý hoàn tất và vẫn duy trì kiểm tra sức khỏe. Dashboard không cho rút máy cuối cùng đang nhận tải. Tắt LB gỡ nhóm khỏi proxy, yêu cầu mới tới proxy khi chưa có nhóm sẽ nhận HTTP 503. Bật lại giữ nguyên các máy đã tạm rút.
 
 ---
 
 ## 5. Dashboard & Realtime Reconciliation
 
-- 10 hash routes: `#projects`, `#overview`, `#hosts`, `#load-balancer`, `#metrics`, `#events`, `#incidents`, `#defense`, `#policies`, `#settings` (+ `AuthView`).
-- `useWebSocket.ts` mở `/api/v1/ws`, gửi `ping` mỗi 8 giây đo RTT, tự reconnect cố định sau `3000ms` khi rớt mạng.
-- `useInfrastructure.ts` xử lý trực tiếp sự kiện realtime (giới hạn `120` mẫu metric/node), và tự gọi REST reconciliation (nodes, incidents, defense actions, detection events) mỗi khi WebSocket kết nối lại.
+Controller lưu các thay đổi kết nối, sự cố mới hoặc đã đóng, lệnh bảo vệ và khôi phục vào `project_activity` trong cùng giao dịch với thay đổi gốc. WebSocket gửi sự kiện sau khi commit. Dashboard hợp nhất lịch sử dự án với sự kiện trực tiếp và hiển thị 5 hoạt động mới nhất trên Tổng quan.
+
+Nhật ký sự kiện kết hợp `project_activity` (gồm các thay đổi quản trị từ khi nâng cấp) với `detection_events` theo dự án. Dashboard đối chiếu WebSocket với các trang REST bằng định danh sự kiện và giữ vị trí khi người dùng đọc lịch sử. Chỉ phần thân bảng cuộn. Khi có sự kiện mới, người dùng có thể bấm thông báo hoặc cuộn lên đầu để xem. Máy chủ và thời gian được lọc tại Controller. Từ khóa và nhóm sự kiện được lọc trên các bản ghi đã tải, tự tìm thêm tối đa bốn trang mỗi lần đổi bộ lọc nếu có dưới 10 kết quả.
+
+- 8 hash routes: `#projects`, `#overview`, `#load-balancer`, `#events`, `#incidents`, `#defense`, `#policies`, `#settings` (+ `AuthView`).
+- **Tổng quan → Chi tiết máy chủ → Lịch sử tài nguyên** hiển thị 30, 60 hoặc 120 mẫu CPU và RAM của máy đã chọn. Liên kết cũ `#metrics` chuyển về `#overview`.
+- `useWebSocket.ts` mở `/api/v1/ws`, gửi `ping` mỗi 5 giây, giới hạn 10 giây cho bắt tay hoặc phản hồi `pong`. Khi lỗi, thử lại sau 3 giây hoặc ngay khi trình duyệt báo có mạng.
+- `useInfrastructure.ts` cập nhật mẫu trực tiếp (tối đa 151 mẫu/máy). `dashboard_changed` báo cho các phiên đang mở đọc lại dữ liệu liên quan sau khi Controller lưu thành công. Dashboard gom thông báo trong 120 ms và xử lý các thay đổi đến trong lúc đang tải ở lượt tiếp theo.
+- Khi tab hiện, dashboard đối soát REST khi kết nối lại, khi trở về tab và mỗi 60 giây. Khi WebSocket gián đoạn, dashboard thử đọc REST mỗi 5 giây. Trạng thái LB được đọc riêng mỗi 2,5 giây sau khi lần đọc trước hoàn tất.
+- Trang Cân bằng tải mở SSE khi đang hiển thị và LB đã đồng bộ. Proxy ghi nhận máy đích ngay khi cấp lượt xử lý. Các lần kiểm tra sức khỏe và yêu cầu bị từ chối trước khi chọn máy không tính vào luồng. Mỗi chấm đi từ Client qua LB đến máy đã chọn. Số trên chấm cho biết lượng yêu cầu khi nhóm theo đích. Thời gian chuyển động chỉ để minh họa hướng truyền.
 - Auth của Dashboard hiện là **demo client-side gate** (`localStorage`, tài khoản mặc định `admin@sentinelx.com` / `P@ssw0rd`). Server-side JWT/RBAC nằm ngoài phạm vi Core hiện tại.

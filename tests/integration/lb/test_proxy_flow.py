@@ -8,6 +8,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from sentinelx_lb.config import BackendConfig, LBAlgorithm, LBSettings
 from sentinelx_lb.server import create_app
+from sentinelx_lb.traffic import Subscriber
 
 
 @pytest.fixture
@@ -249,7 +250,7 @@ async def test_proxy_preserves_multi_set_cookie_without_cross_client_leakage() -
         assert any("sid=abc123" in c for c in cookies)
         assert any("csrf=xyz789" in c for c in cookies)
         data1 = await r1.json()
-        assert data1["forwarded_proto"] == "https"
+        assert data1["forwarded_proto"] == "http"
 
         # Independent client without Cookie header must NOT inherit client_a's cookies from LB
         r2 = await client_b.get("/login")
@@ -259,3 +260,52 @@ async def test_proxy_preserves_multi_set_cookie_without_cross_client_leakage() -
         await client_b.close()
         await client_a.close()
         await upstream_server.close()
+
+
+@pytest.mark.asyncio
+async def test_ingress_is_authenticated_and_rebuilds_identity(mock_upstream_a: TestServer) -> None:
+    secret = "test-only-" * 4
+    settings = LBSettings(
+        backends=[BackendConfig(url=f"http://127.0.0.1:{mock_upstream_a.port}")],
+        ingress_token=secret,
+    )
+    async with TestClient(TestServer(create_app(settings))) as client:
+        headers = {
+            "X-Real-IP": "192.0.2.3",
+            "X-Forwarded-For": "192.0.2.4",
+            "Forwarded": "for=192.0.2.5",
+            "X-SentinelX-Ingress": "ignored",
+        }
+        for token, expected in [("ignored", "127.0.0.1"), (secret, "192.0.2.4")]:
+            headers["X-SentinelX-Ingress"] = token
+            response = await client.post("/echo", headers=headers, json={})
+            assert response.status == 200
+            received = (await response.json())["received_headers"]
+            assert received["X-Forwarded-For"] == received["X-Real-IP"] == expected
+            assert "Forwarded" not in received
+            assert "X-SentinelX-Ingress" not in received
+        headers["X-Forwarded-For"] = "192.0.2.4, 192.0.2.6"
+        assert (await client.post("/echo", headers=headers, json={})).status == 400
+
+
+def test_traffic_burst_is_bounded_and_counted_per_destination() -> None:
+    reader = Subscriber()
+    for _ in range(500):
+        reader.record("a")
+        reader.record("b")
+    routes = reader.take()
+    assert routes == [("a", 1), ("b", 1)] * 8 + [("a", 492), ("b", 492)]
+    assert reader.take() == []
+
+
+async def test_traffic_requires_admin_and_matching_owner() -> None:
+    app = create_app(LBSettings(backends=[], admin_token="test-token"))
+    headers = {"Authorization": "Bearer test-token"}
+    async with TestClient(TestServer(app)) as client:
+        url = "/lb/admin/traffic?project_id=wrong"
+        assert (await client.get(url)).status == 401
+        claimed = await client.put(
+            "/lb/admin/config", headers=headers, json={"owner_project_id": "demo"}
+        )
+        assert claimed.status == 200
+        assert (await client.get(url, headers=headers)).status == 409

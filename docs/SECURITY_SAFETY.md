@@ -14,7 +14,7 @@ Nguyên tắc cốt lõi: **Controller ra quyết định → Agent xác thực 
    - Từ chối lệnh hết hạn (`expires_at <= now`), lệch tương lai > 300s, hoặc vòng đời lệnh > 3600s.
    - Kiểm tra lại độc lập trên máy đích: loopback, IP local interface (`psutil.net_if_addrs()`), địa chỉ Controller (kể cả DNS resolve), `protected_cidrs` cục bộ.
    - Riêng lệnh `UNBLOCK_IP_NFTABLES` luôn được phép chạy để khôi phục kết nối kể cả khi IP được thêm vào `protected_cidrs` sau đó.
-   - Hiện chỉ nhận `BLOCK_IP_NFTABLES`, `UNBLOCK_IP_NFTABLES`, `ALERT_ONLY`. Các action resource đặc quyền bị từ chối trước thực thi.
+   - Mặc định nhận `BLOCK_IP_NFTABLES`, `UNBLOCK_IP_NFTABLES`, `ALERT_ONLY`. Hai lệnh Level 2 bên dưới cần bật riêng trên Agent và dịch vụ.
 3. **Tầng Executor (`NftablesDefenseExecutor`)**:
    - Chỉ thao tác trong bảng riêng `table inet sentinelx` (hook `input` hoặc `forward` cấu hình được).
    - Mỗi phần tử chặn gắn timeout hữu hạn và comment chứa UUID của `defense_action` sở hữu → lệnh gỡ chặn chỉ xóa đúng rule do SentinelX tạo, không đụng rule hệ thống khác.
@@ -52,6 +52,16 @@ Service Agent không chạy root, chỉ có capability mạng được bật rõ
 tắt các policy legacy `RESTART_SERVICE`, `CLEAR_OS_CACHE`, `ADAPTIVE`; operator đổi
 chúng sang `ALERT_ONLY` và bật lại nếu cần. Lịch sử quyết định/lệnh được giữ nguyên.
 Không suy luận rằng xóa page cache sẽ giải phóng allocation RAM của ứng dụng.
+
+### Tự phục hồi dịch vụ demo Level 2
+
+Agent Linux dùng nftables chỉ quảng bá hai lệnh khi bật `SENTINELX_WORKLOAD_RECOVERY`, có cgroup và socket của `sentinelx-demo-workload.service`. API từ chối tạo thủ công hai lệnh này. Controller chỉ cho phép đúng loại sự cố, đúng dịch vụ, ba mẫu liên tiếp và Agent hỗ trợ. Khi thiếu bằng chứng, hệ thống chỉ cảnh báo. Controller chấp nhận mẫu mới tối đa 15 giây và đồng hồ VM đi trước tối đa 10 giây. Lệnh hết hạn sau tối đa 20 giây.
+
+Dịch vụ xác minh UID `sentinelx-agent` bằng `SO_PEERCRED` qua socket Unix trong thư mục runtime do systemd quản lý. Mẫu phải thuộc tác vụ đang chạy và có tuổi từ 0 đến 20 giây trên đồng hồ của chính VM. Không có đường HTTP để gọi hai thao tác này.
+
+- `RESTART_WORKLOAD` chỉ áp dụng khi dịch vụ chiếm phần lớn CPU theo điều kiện của chính sách và đang xuất báo cáo. Dịch vụ tự thoát, systemd khởi động lại. Báo cáo đang chạy và tệp tạm sẽ mất. Có thể gián đoạn yêu cầu trên máy này trong lúc khởi động.
+- `CLEAR_APP_CACHE` yêu cầu RAM dịch vụ còn từ 85% của `memory.high` và đang nạp danh mục. Ứng dụng hủy tác vụ nạp, đóng các vùng nhớ của danh mục. Không tác động bộ nhớ đệm hệ điều hành.
+- Agent kiểm tra lại PID, trạng thái tác vụ và HTTP health. Với RAM, Agent còn kiểm tra số trang và mức dùng bộ nhớ sau xử lý. Không cấp quyền sudo cho Agent.
 
 | Luồng | Cơ chế hiện tại | Lưu ý vận hành |
 |---|---|---|

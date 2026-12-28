@@ -1,154 +1,109 @@
-import type { LBAlgorithmType, ProjectLBConfig } from "../types";
+import type { ProjectLBConfig } from "../types";
+
+const algorithms = [
+  ["round_robin", "Round Robin", "Lần lượt gửi yêu cầu đến từng máy chủ sẵn sàng."],
+  ["least_in_flight", "Least In-Flight", "Ưu tiên máy chủ đang xử lý ít yêu cầu nhất."],
+] as const;
+
+const checks = [
+  ["health_interval_seconds", "Chu kỳ kiểm tra", "giây", "Từ 0,5 đến 300 giây."],
+  ["failure_threshold", "Số lần thất bại liên tiếp", "lần", "Tạm ngừng gửi yêu cầu đến máy chủ."],
+  ["success_threshold", "Số lần thành công liên tiếp", "lần", "Cho phép máy chủ nhận lại yêu cầu."],
+] as const;
 
 export function ProjectLBTechnicalFields({
   idPrefix,
   value,
   onChange,
-  currentAlgorithm,
-  disabled = false,
+  pathOverrides,
+  validPath,
+  disabled,
 }: {
   idPrefix: string;
   value: ProjectLBConfig;
   onChange: (next: ProjectLBConfig) => void;
-  currentAlgorithm?: LBAlgorithmType;
-  disabled?: boolean;
+  pathOverrides: number;
+  validPath: boolean;
+  disabled: boolean;
 }) {
   return (
-    <div className="lb-advanced-panel">
-      <div className="form-group">
-        <label id={`${idPrefix}-lb-algo-label`}>Thuật toán chia tải</label>
-        <div
-          className="lb-algo-segmented lb-algo-segmented-full"
-          role="group"
-          aria-labelledby={`${idPrefix}-lb-algo-label`}
-        >
-          <button
-            type="button"
-            className={value.algorithm === "round_robin" ? "active" : ""}
-            aria-pressed={value.algorithm === "round_robin"}
-            onClick={() => onChange({ ...value, algorithm: "round_robin" })}
-            disabled={disabled}
-          >
-            {currentAlgorithm === "round_robin"
-              ? "Round Robin (hiện tại)"
-              : "Round Robin"}
-          </button>
-          <button
-            type="button"
-            className={value.algorithm === "least_in_flight" ? "active" : ""}
-            aria-pressed={value.algorithm === "least_in_flight"}
-            onClick={() => onChange({ ...value, algorithm: "least_in_flight" })}
-            disabled={disabled}
-          >
-            {currentAlgorithm === "least_in_flight"
-              ? "Least In-Flight (hiện tại)"
-              : "Least In-Flight"}
-          </button>
+    <>
+      <fieldset className="lb-algorithms" disabled={disabled}>
+        <legend>Thuật toán chia tải</legend>
+        <div>
+          {algorithms.map(([algorithm, name, description]) => (
+            <label key={algorithm}>
+              <input
+                type="radio"
+                name={`${idPrefix}-algorithm`}
+                value={algorithm}
+                checked={value.algorithm === algorithm}
+                onChange={() => onChange({ ...value, algorithm })}
+              />
+              <span>{name}<small>{description}</small></span>
+            </label>
+          ))}
         </div>
-      </div>
+      </fieldset>
 
-      <div className="lb-fields-grid">
-        <div className="form-group">
-          <label htmlFor={`${idPrefix}-lb-url`}>Endpoint LB</label>
+      <fieldset className="lb-checks" disabled={disabled}>
+        <legend>Kiểm tra tình trạng máy chủ</legend>
+        <label>
+          <span>Đường dẫn kiểm tra
+            <small id={`${idPrefix}-path-hint`}>
+              {pathOverrides
+                ? `${pathOverrides} máy chủ dùng đường dẫn riêng, không chịu ảnh hưởng khi đổi mặc định.`
+                : "Mặc định cho máy chủ chưa có đường dẫn riêng."}
+            </small>
+          </span>
           <input
-            id={`${idPrefix}-lb-url`}
-            type="url"
-            className="form-input font-mono"
-            placeholder="Mặc định theo hệ thống"
-            value={value.lb_url ?? ""}
-            onChange={(e) => onChange({ ...value, lb_url: e.target.value })}
-            disabled={disabled}
-          />
-        </div>
-
-        <div className="form-group">
-          <label htmlFor={`${idPrefix}-lb-health-path`}>Health Check</label>
-          <input
-            id={`${idPrefix}-lb-health-path`}
             type="text"
-            className="form-input font-mono"
+            className="form-input"
             value={value.health_path}
-            onChange={(e) =>
-              onChange({ ...value, health_path: e.target.value })
-            }
-            onBlur={(e) => {
-              const cleaned = e.target.value.trim();
-              if (!cleaned) {
-                onChange({ ...value, health_path: "/health" });
-              } else if (!cleaned.startsWith("/")) {
-                onChange({ ...value, health_path: `/${cleaned}` });
-              }
-            }}
+            onChange={(e) => onChange({ ...value, health_path: e.target.value })}
+            required
+            maxLength={255}
+            spellCheck={false}
             placeholder="/health"
-            disabled={disabled}
+            aria-invalid={!validPath}
+            aria-label="Đường dẫn kiểm tra"
+            aria-describedby={`${idPrefix}-path-hint`}
           />
-        </div>
-      </div>
-
-      <div className="lb-fields-grid lb-fields-grid-3">
-        <div className="form-group">
-          <label htmlFor={`${idPrefix}-lb-interval`}>
-            Chu kỳ probe (giây)
-          </label>
-          <input
-            id={`${idPrefix}-lb-interval`}
-            type="number"
-            className="form-input font-mono"
-            min={0.5}
-            max={300}
-            step={0.5}
-            value={value.health_interval_seconds}
-            onChange={(e) =>
-              onChange({
-                ...value,
-                health_interval_seconds: Math.max(
-                  0.5,
-                  Number(e.target.value) || 3,
-                ),
-              })
-            }
-            disabled={disabled}
-          />
-        </div>
-
-        <div className="form-group">
-          <label htmlFor={`${idPrefix}-lb-fail`}>Ngưỡng eject</label>
-          <input
-            id={`${idPrefix}-lb-fail`}
-            type="number"
-            className="form-input font-mono"
-            min={1}
-            max={20}
-            value={value.failure_threshold}
-            onChange={(e) =>
-              onChange({
-                ...value,
-                failure_threshold: Math.max(1, Number(e.target.value) || 3),
-              })
-            }
-            disabled={disabled}
-          />
-        </div>
-
-        <div className="form-group">
-          <label htmlFor={`${idPrefix}-lb-succ`}>Ngưỡng hồi phục</label>
-          <input
-            id={`${idPrefix}-lb-succ`}
-            type="number"
-            className="form-input font-mono"
-            min={1}
-            max={20}
-            value={value.success_threshold}
-            onChange={(e) =>
-              onChange({
-                ...value,
-                success_threshold: Math.max(1, Number(e.target.value) || 2),
-              })
-            }
-            disabled={disabled}
-          />
-        </div>
-      </div>
-    </div>
+        </label>
+        {!validPath && <small className="lb-invalid" role="alert">Nhập đường dẫn như /health, không kèm tên miền, khoảng trắng, dấu # hoặc dấu gạch chéo ngược.</small>}
+        {checks.map(([key, label, unit, note]) => {
+          const interval = key === "health_interval_seconds";
+          const min = interval ? 0.5 : 1;
+          const max = interval ? 300 : 20;
+          const n = value[key];
+          const invalid = !Number.isFinite(n) || n < min || n > max || (!interval && !Number.isInteger(n));
+          return (
+            <label key={key}>
+              <span>{label}
+                <small id={`${idPrefix}-${key}`} className={invalid ? "lb-invalid" : undefined}>
+                  {invalid ? (interval ? "Nhập từ 0,5 đến 300 giây." : "Nhập số nguyên từ 1 đến 20.") : note}
+                </small>
+              </span>
+              <span className="lb-number">
+                <input
+                  className="form-input"
+                  type="number"
+                  aria-label={label}
+                  aria-invalid={invalid}
+                  aria-describedby={`${idPrefix}-${key}`}
+                  required
+                  min={min}
+                  max={max}
+                  step={interval ? "any" : 1}
+                  value={Number.isFinite(n) ? n : ""}
+                  onChange={(e) => onChange({ ...value, [key]: e.target.valueAsNumber })}
+                />
+                {unit}
+              </span>
+            </label>
+          );
+        })}
+      </fieldset>
+    </>
   );
 }

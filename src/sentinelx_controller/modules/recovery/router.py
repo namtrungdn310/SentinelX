@@ -46,7 +46,7 @@ def get_recovery_service(
         defense_service=defense,
         incident_service=incidents,
         realtime_hub=realtime_hub,
-        publisher=CommittedPublisher(background_tasks, realtime_hub),
+        publisher=CommittedPublisher(background_tasks, realtime_hub, session),
         safety=request.app.state.settings.safety,
         policy_service=policy,
         detection_service=detection,

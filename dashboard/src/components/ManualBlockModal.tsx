@@ -1,11 +1,13 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { CheckCircle2, Flame, ShieldAlert, X } from "lucide-react";
 import type { DefenseAction, IPWhitelist, Node } from "../types";
-import { createManualDefenseAction, fetchWhitelist } from "../api";
-import { validateManualBlockIp } from "../presentation";
+import { createManualDefenseAction, fetchWhitelist, fetchProtections } from "../api";
+import { nodeLabel, validateManualBlockIp } from "../presentation";
+import { systemAddresses } from "../protectedAddresses";
 import { Modal } from "./Modal";
 
 interface Props {
+  policyRevision?: number;
   isOpen: boolean;
   onClose: () => void;
   nodes: Node[];
@@ -14,6 +16,7 @@ interface Props {
 }
 
 export function ManualBlockModal({
+  policyRevision = 0,
   isOpen,
   onClose,
   nodes,
@@ -26,32 +29,40 @@ export function ManualBlockModal({
   const [durationMinutes, setDurationMinutes] = useState(30);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [effectiveWhitelist, setEffectiveWhitelist] = useState<IPWhitelist[]>([]);
+  const [safe, setSafe] = useState<{key:string; items:IPWhitelist[] | null}>();
 
-  const effectiveNodeId = nodes.some((n) => n.id === nodeId) ? nodeId : nodes[0]?.id || "";
+  const effectiveNodeId = nodes.some((n) => n.id === nodeId) ? nodeId : "";
   const selectedNode = useMemo(
     () => nodes.find((n) => n.id === effectiveNodeId),
     [nodes, effectiveNodeId],
   );
   const projectId = selectedNode?.project_id ?? nodes[0]?.project_id ?? null;
 
+  const key = projectId + "/" + policyRevision;
+  const effectiveWhitelist = safe?.key === key ? safe.items : undefined;
+
   useEffect(() => {
     if (!isOpen || !projectId) return;
     let cancelled = false;
-    void fetchWhitelist(projectId)
-      .then((items) => {
-        if (!cancelled) setEffectiveWhitelist(items);
+    void Promise.all([fetchWhitelist(projectId),fetchProtections(projectId)])
+      .then(([items, system]) => {
+        const protectedIPs = systemAddresses(system).map(({key,addresses,role})=>({
+          id:key, cidr:addresses[0], project_id:projectId, description:role, created_at:"",
+        }));
+        if (!cancelled) setSafe({ key,items:[...protectedIPs,...items] });
       })
       .catch(() => {
-        if (!cancelled) setEffectiveWhitelist([]);
+        if (!cancelled) setSafe({ key,items:null });
       });
     return () => {
       cancelled = true;
     };
-  }, [isOpen, projectId]);
+  }, [isOpen, projectId, key]);
 
   const ipCheck = useMemo(
-    () => validateManualBlockIp(targetIp, selectedNode, effectiveWhitelist, existingActions),
+    () => !effectiveWhitelist ? { valid:false, status:"invalid", message:effectiveWhitelist===null ?
+      "Không tải được danh sách an toàn. Hãy đóng và mở lại biểu mẫu." : "Đang kiểm tra danh sách an toàn…" }
+      : validateManualBlockIp(targetIp, selectedNode, effectiveWhitelist, existingActions),
     [targetIp, selectedNode, effectiveWhitelist, existingActions],
   );
 
@@ -68,6 +79,7 @@ export function ManualBlockModal({
       return;
     }
 
+    if (!selectedNode || !window.confirm(`Chặn ${targetIp.trim()} trên ${nodeLabel(selectedNode)} trong ${durationMinutes} phút?`)) return;
     setLoading(true);
     setError(null);
     try {
@@ -157,10 +169,10 @@ export function ManualBlockModal({
               onChange={(e) => setNodeId(e.target.value)}
               disabled={loading || nodes.length === 0}
             >
-              {nodes.length === 0 && <option value="">Không có máy chủ trong dự án</option>}
+              {!effectiveNodeId && <option value="">Chọn máy chủ sẵn sàng</option>}
               {nodes.map((n) => (
                 <option key={n.id} value={n.id}>
-                  {n.hostname} · {n.ip_address}
+                  {nodeLabel(n)} · {n.ip_address}
                 </option>
               ))}
             </select>
@@ -199,7 +211,7 @@ export function ManualBlockModal({
             disabled={loading || !effectiveNodeId || !ipCheck.valid}
           >
             <Flame size={16} />
-            {loading ? "Đang gửi lệnh..." : "Kích hoạt lệnh chặn ngay"}
+            {loading ? "Đang gửi lệnh..." : "Gửi lệnh chặn"}
           </button>
         </div>
       </form>

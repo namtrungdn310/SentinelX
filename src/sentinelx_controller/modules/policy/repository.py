@@ -3,7 +3,7 @@
 import hashlib
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -78,6 +78,24 @@ class PolicyRepository:
         await self._session.flush()
 
     # ─── DEFENSE POLICIES ───
+
+    async def incident_decisions(
+        self, ids: list[str], per_incident: int
+    ) -> list[PolicyDecisionModel]:
+        # Use the incident link captured during policy evaluation, not today's rules.
+        decision = PolicyDecisionModel
+        incident = decision.snapshot["event"]["incident_id"].as_string()
+        ranked = select(
+            decision.id,
+            func.row_number().over(
+                partition_by=incident, order_by=(decision.created_at.desc(), decision.id)
+            ).label("position"),
+        ).where(incident.in_(ids)).subquery()
+        rows = await self._session.scalars(
+            select(decision).join(ranked, ranked.c.id == decision.id)
+            .where(ranked.c.position <= per_incident).order_by(ranked.c.position)
+        )
+        return list(rows)
 
     async def decisions(
         self, node_id: uuid.UUID | None, limit: int, offset: int

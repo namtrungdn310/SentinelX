@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 import psutil
 
 from sentinelx_common.contracts.command_parameters import (
+    WORKLOAD_ACTIONS,
     is_protected_system_service,
     normalize_command,
 )
@@ -78,6 +79,13 @@ class LocalSafetyValidator:
             )
         except ValueError as error:
             return False, str(error)
+        if command.action_type in WORKLOAD_ACTIONS:
+            observed = datetime.fromisoformat(command.command_payload["observed_at"])
+            if not command.node_id or not command.delivery_token or not (
+                -3 <= (now - observed).total_seconds() <= 20
+            ):
+                return False, "Recovery requires fresh evidence and an addressed leased command"
+            return True, None
         # Unblocking an owned action restores connectivity; do not prevent recovery
         # merely because an address was added to protection after the block.
         if command.action_type == PolicyActionType.UNBLOCK_IP_NFTABLES.value:

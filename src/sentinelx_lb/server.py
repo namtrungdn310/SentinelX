@@ -14,6 +14,7 @@ from sentinelx_lb.config import BackendConfig, HealthCheckConfig, LBAlgorithm, L
 from sentinelx_lb.health import ActiveHealthChecker
 from sentinelx_lb.pool import BackendPool
 from sentinelx_lb.proxy import ReverseProxyHandler
+from sentinelx_lb.traffic import TrafficFeed
 
 logger = logging.getLogger("sentinelx_lb.server")
 
@@ -24,6 +25,7 @@ BALANCER_KEY = web.AppKey("balancer", LoadBalancer)
 CLIENT_SESSION_KEY = web.AppKey("client_session", ClientSession)
 PROXY_HANDLER_KEY = web.AppKey("proxy_handler", ReverseProxyHandler)
 HEALTH_CHECKER_KEY = web.AppKey("health_checker", ActiveHealthChecker)
+TRAFFIC_KEY = web.AppKey("traffic", TrafficFeed)
 CONFIG_LOCK_KEY = web.AppKey("config_lock", asyncio.Lock)
 
 
@@ -103,6 +105,16 @@ def _authorize_admin(request: web.Request) -> web.Response | None:
     return None
 
 
+async def live_traffic(request: web.Request) -> web.StreamResponse:
+    denied = _authorize_admin(request)
+    if denied is not None:
+        return denied
+    owner = request.app[OWNER_KEY].owner_project_id
+    if not owner or request.query.get("project_id") != owner:
+        return web.json_response({"error": "Inactive project"}, status=409)
+    return await request.app[TRAFFIC_KEY].stream(request)
+
+
 async def update_lb_config(request: web.Request) -> web.Response:
     """Validate all fields and ownership before atomically publishing a new configuration."""
     denied = _authorize_admin(request)
@@ -128,11 +140,14 @@ async def update_lb_config(request: web.Request) -> web.Response:
             request.app[BALANCER_KEY].set_algorithm(payload.algorithm)
             settings.algorithm = payload.algorithm
         if payload.backends is not None:
-            request.app[POOL_KEY].sync_pool(payload.backends)
+            request.app[POOL_KEY].sync_pool(
+                payload.backends, check_new=request.app[HEALTH_CHECKER_KEY].config.enabled
+            )
             settings.backends = payload.backends
         if payload.health_check is not None:
             settings.health_check = payload.health_check
         if payload.release_owner:
+            request.app[TRAFFIC_KEY].reset()
             request.app[OWNER_KEY].owner_project_id = None
         elif payload.owner_project_id is not None:
             request.app[OWNER_KEY].owner_project_id = payload.owner_project_id
@@ -214,6 +229,7 @@ def create_app(settings: LBSettings | None = None) -> web.Application:
     app = web.Application()
     app[CONFIG_LOCK_KEY] = asyncio.Lock()
     app[OWNER_KEY] = ControlState()
+    app[TRAFFIC_KEY] = TrafficFeed()
 
     pool = BackendPool.from_configs(settings.backends)
     balancer = LoadBalancer(pool=pool, algorithm=settings.algorithm)
@@ -233,6 +249,8 @@ def create_app(settings: LBSettings | None = None) -> web.Application:
             balancer=balancer,
             session=session,
             client_timeout_seconds=settings.client_timeout_seconds,
+            ingress_token=settings.ingress_token,
+            traffic=app[TRAFFIC_KEY],
         )
         application[CLIENT_SESSION_KEY] = session
         application[PROXY_HANDLER_KEY] = handler
@@ -254,12 +272,17 @@ def create_app(settings: LBSettings | None = None) -> web.Application:
             await session.close()
             logger.info("Closed upstream ClientSession.")
 
+    async def on_shutdown(application: web.Application) -> None:
+        application[TRAFFIC_KEY].reset()
+
+    app.on_shutdown.append(on_shutdown)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
 
     # 1. Management and introspection endpoints
     app.router.add_get("/health", health_check)
     app.router.add_get("/lb/status", lb_status)
+    app.router.add_get("/lb/admin/traffic", live_traffic, allow_head=False)
     app.router.add_put("/lb/admin/config", update_lb_config)
     app.router.add_patch("/lb/admin/algorithm", update_lb_algorithm)
     app.router.add_post("/lb/admin/backends/state", set_backend_state)
