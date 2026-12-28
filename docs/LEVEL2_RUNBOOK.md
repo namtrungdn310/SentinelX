@@ -133,25 +133,14 @@ chưa có server-side operator JWT/RBAC của M9.
        - Trên `SentinelX-Node02`: `NODE_NAME=vm-node-02 PORT=8080 python app.py`
 - **Tiêu chí PASS Bước 4**: Từ Laptop A chạy `curl http://<TS_VM_01>:8080/health` và `curl http://<TS_VM_02>:8080/health` đều trả về `{"status": "healthy", ...}`.
 
-### Bước 5 — Đăng ký Node trên Dashboard & Cài `sentinelx-agent` qua Bundle Self-Service
-- **Thao tác**:
-  1. Trên Dashboard (`http://localhost:5174`), tạo **Project** mới (ví dụ: `PBL4 Multi-Host Demo`).
-  2. Bấm **+ Thêm máy chủ** lần lượt cho 2 VM (sửa ô **Controller URL** thành `http://<TS_LAPTOP_A>:8000`):
-     - Máy 1: Hostname = `vm-node-01`, Địa chỉ IP = `<TS_VM_01>`
-     - Máy 2: Hostname = `vm-node-02`, Địa chỉ IP = `<TS_VM_02>`
-  3. Tại Bước 2 của modal (tab **Cài chuẩn Linux (systemd)**), copy đoạn lệnh tải bundle + kiểm tra `sha256sum -c -` + `sudo python3 manage.py install ...` chạy trên từng VM; sau đó chạy `sudo python3 manage.py enroll` và dán token 1 lần từ Dashboard.
-  4. Cấu hình `/etc/sentinelx-agent/agent.yaml` trên mỗi VM trước khi chạy thật:
-     - Kiểm tra tên card mạng Tailscale/NAT bằng `ip -br link` (thường để bắt gói tin LAN/Tailscale chọn `tailscale0` cho traffic qua Tailscale hoặc interface thực tế nhận attack).
-     - Điền `protected_cidrs: ["<TS_LAPTOP_A>/32", "127.0.0.0/8"]` (**bắt buộc** để không tự khóa Control Plane/LB).
-     - Bật `network_capture_enabled: true` và `defense_executor_type: nftables`.
-  5. Cấp capability tối thiểu & khởi động:
-     ```bash
-     sudo python3 manage.py capture-permissions --enable
-     sudo python3 manage.py defense-permissions --enable
-     sudo python3 manage.py check
-     sudo python3 manage.py restart
-     sudo python3 manage.py status
-     ```
+### Bước 5 — Thêm máy Linux từ dashboard
+
+1. Đặt `SENTINELX_AGENT_CONTROLLER_URL=http://<TS_LAPTOP_A>:8000` cho dịch vụ Controller trước khi khởi động. Kiểm tra `controller_url` trong `GET /api/v1/system/agent-bundle`.
+2. Mở dự án trên dashboard → **Tổng quan → Máy chủ → Thêm máy chủ**. Nhập tên hiển thị nếu cần. Chọn **Tạo lệnh cài đặt** riêng cho từng VM mới.
+3. Kiểm tra các [gói cần thiết](AGENT_INSTALLATION.md). Trong **Tùy chọn giám sát và bảo vệ**, chọn giao diện mạng phù hợp, ví dụ `tailscale0` khi giám sát lưu lượng Tailscale. Kiểm tra IP quản trị thuộc danh sách an toàn trước khi bật phòng thủ.
+4. Sao chép lệnh và chạy trên đúng máy Linux. Lệnh tự kiểm tra gói, cài Agent, đăng ký và bật dịch vụ systemd. Không gửi lệnh cho người khác hoặc dùng lại trên VM thứ hai.
+5. Kiểm tra `systemctl status sentinelx-agent`, danh sách `protected_cidrs` trong `/etc/sentinelx-agent/agent.yaml` và trạng thái trên dashboard. Máy đã có Agent giữ nguyên cấu hình khi nâng cấp theo hướng dẫn `manage.py update`.
+
 - **Tiêu chí PASS Bước 5**: Cả hai node ONLINE, đúng hardware riêng, có metric mới;
   resource/capture/firewall báo ready nếu đã bật. Capture disabled/degraded không
   được coi là đã nghiệm thu M2 chỉ vì heartbeat vẫn chạy. Đồng bộ giờ qua NTP:
@@ -160,11 +149,11 @@ chưa có server-side operator JWT/RBAC của M9.
 ### Bước 6 — Kích hoạt Load Balancer Pool & Chính sách Bảo vệ từ Dashboard
 - **Thao tác**:
   1. Vào mục **Cân bằng tải** của Project → bật Load Balancer (đặt Endpoint `http://host.docker.internal:8080` hoặc giữ mặc định nếu đã set `SENTINELX_DEFAULT_LB_URL`), chọn thuật toán `Round Robin`, health path `/health`.
-  2. Chọn thêm `vm-node-01` (port `8080`) và `vm-node-02` (port `8080`) vào Pool.
+  2. Chọn từng máy trong danh sách đang kết nối, chọn IP Tailscale của máy và nhập cổng HTTP của dịch vụ (ví dụ `8080`) rồi đưa vào Pool.
   3. Vào mục **Chính sách bảo vệ**:
      - Thêm `<TS_LAPTOP_A>/32` vào **Danh sách an toàn (Whitelist)**.
      - Bật các chính sách cần demo (ví dụ phát hiện quá tải CPU/RAM, SYN Flood / Port Scan).
-     - CPU/RAM/disk dùng `ALERT_ONLY`. Policy legacy đặc quyền bị tắt khi nâng cấp
+     - CPU/RAM/disk mặc định dùng `ALERT_ONLY`. Policy legacy đặc quyền bị tắt khi nâng cấp
        `0012`: chỉnh về alert-only và bật lại trước demo. Không nâng Agent lên root.
      - Một LB endpoint chỉ bật ở **một project**. Project khác dùng LB instance khác.
        Tắt LB phải sync dọn pool thành công mới nhường endpoint; không bật nhiều
@@ -173,7 +162,7 @@ chưa có server-side operator JWT/RBAC của M9.
 
 ### Bước 7 — Chạy Bộ Kịch bản Nghiệm thu Mức 2 & Thu thập Bằng chứng Báo cáo
 Thực hiện lần lượt 4 kịch bản và chụp ảnh/lưu log đưa vào báo cáo:
-1. **CPU Overload trên 1 VM thật**: gọi `POST http://<TS_VM_01>:8080/stress/cpu?duration=25&workers=2` nếu VM có 2 vCPU. HTTP 202 khởi động job, không phải bằng chứng đã vượt ngưỡng. Kiểm tra `/stress/status`, telemetry thật và detection event; VM02 giữ tải nền. Ba mẫu cadence 5 giây trải 10 giây; thời gian thấy trên UI còn phụ thuộc batch/heartbeat.
+1. **CPU và RAM trên VM thật qua LB**. Laptop B gửi từng request đến Laptop A theo [quy trình bên dưới](#demo-qua-lb). HTTP 202 xác nhận job đã khởi động. Dùng telemetry và sự cố của đúng node để xác minh kết quả.
 2. **LB Health Check Ejection & Recovery**: tắt web `:8080` trên `SentinelX-Node02` → sau 3 probe lỗi LB tự loại `vm-node-02` và 100% request vẫn trả `200 OK` qua `vm-node-01`; bật lại web trên `SentinelX-Node02` → sau 2 probe thành công LB tự thêm lại vào pool.
 3. **Tấn công & Chặn thật bằng `nftables` trên Linux**: chạy port scan / flood có kiểm soát từ Laptop B (hoặc `SentinelX-Node02`) vào `<TS_VM_01>` (đảm bảo IP máy bắn test **không** nằm trong `protected_cidrs` hay Whitelist; địa chỉ `100.x.y.z` của Tailscale được `LocalSafetyValidator` cho phép chặn hợp lệ trong khi Controller `<TS_LAPTOP_A>` vẫn luôn được bảo vệ) → Agent phát hiện, nhận lệnh `BLOCK_IP_NFTABLES`, kiểm chứng rule thật trên VM bằng `sudo nft list table inet sentinelx`, và verify gỡ chặn tự động/thủ công trên Dashboard.
 4. **Kiểm thử qua 5G Hotspot iPhone**: chuyển cả Laptop A và Laptop B sang Wi-Fi phát từ iPhone → xác nhận toàn bộ kết nối Tailscale, telemetry và LB vẫn chạy thông suốt.
@@ -208,7 +197,7 @@ Thực hiện lần lượt 4 kịch bản và chụp ảnh/lưu log đưa vào 
    docker compose exec -T sentinelx_controller uv run alembic check
    ```
 
-   Kết quả cần có head `0012_level2_readiness`, không có schema drift. Rebuild Agent
+   Kết quả cần có head `0016_firewall_history`, không có schema drift. Rebuild Agent
    bundle và cài release mới trên VM để heartbeat có runtime readiness.
    Upgrade xóa metric bản sao, giữ dòng id lớn nhất; downgrade không phục hồi bản sao.
 
@@ -241,11 +230,140 @@ giới hạn theo MemAvailable/cgroup; tự thu hồi sau duration. Không bảo
 RAM nhỏ sẽ vượt 85% tổng VM: đọc baseline thật và dùng ngưỡng lab phù hợp nếu cần,
 ghi lại mọi thay đổi và khôi phục sau demo. Không tăng allocation tới OOM để đạt demo.
 
-```bash
-curl -fsS -X POST 'http://127.0.0.1:8080/stress/cpu?duration=25&workers=2'
-curl -fsS -X POST 'http://127.0.0.1:8080/stress/memory?duration=20&mb=64'
-curl -fsS -X POST http://127.0.0.1:8080/stress/reset
+<a id="demo-qua-lb"></a>
+
+### Demo cân bằng tải, CPU và RAM từ Windows
+
+Để tạo bộ tệp bấm đúp cho Laptop B, trên Laptop A chạy một lần ở gốc repo
+`powershell.exe -NoProfile -File .\scripts\level2_client.ps1 -LoadBalancer <TS_LAPTOP_A>`.
+Script lưu ba tệp trong `deploy/multihost/SentinelX-Client/` của dự án.
+Gửi `deploy/multihost/SentinelX-Client.zip` cho Thịnh giải nén.
+Trong thư mục đã giải nén, mở CMD hoặc PowerShell và chọn **một** lệnh mỗi lượt.
+
+| Mục đích | Lệnh dùng chung cho CMD và PowerShell |
+| --- | --- |
+| Kiểm tra phân phối tải | `.\00-LB.cmd` |
+| Xuất báo cáo đơn hàng (CPU) | `.\01-CPU-Xuat-bao-cao.cmd` |
+| Nạp danh mục (RAM) | `.\02-RAM-Nap-danh-muc.cmd` |
+
+Các tệp chạy ngay khi mở và chỉ dừng ở cuối để bạn đọc kết quả.
+Script tạo mới `00-LB.cmd` với 3 yêu cầu GET tuần tự và ghi đè tệp cũ khi chạy lại.
+
+Trên trang **Cân bằng tải**, đối chiếu cột `node_name` trong terminal với số yêu cầu
+tăng thêm của từng máy. Khi có ít nhất hai máy sẵn sàng, có thể **Tạm rút** một máy,
+chạy lại lệnh và kiểm tra máy đó không nhận yêu cầu mới. Chọn **Bật lại** và kiểm tra
+phân phối lần nữa. Với **Least In-Flight**, khi mọi máy cùng có 0 yêu cầu đang xử lý,
+LB chọn luân phiên. Cần các yêu cầu đang xử lý đồng thời để thấy sự khác biệt.
+
+Để demo từng lượt đọc danh mục, thay `<TS_LAPTOP_A>` bằng IP Tailscale của LB
+và chạy lệnh sau trong CMD hoặc PowerShell. Mỗi lượt gửi đúng một yêu cầu.
+
+```bat
+curl.exe -sS --max-time 5 -D - -o NUL http://<TS_LAPTOP_A>:8080/catalog/products | findstr.exe /I "HTTP/ X-Node X-Cache"
 ```
+
+`X-Node` cho biết máy xử lý. `X-Cache` cho biết dữ liệu có sẵn trong bộ nhớ
+đệm của máy đó hay không. Khi máy trả về `MISS`, ứng dụng vẫn tạo và trả danh mục.
+
+**Laptop B (Thịnh)** mở PowerShell, thay `<TS_LAPTOP_A>` bằng IPv4 Tailscale
+của máy Trung. Chỉ dùng một địa chỉ LB cho cả ba VM. Mỗi request được
+chuyển tới **một** backend đang khỏe. Với Round Robin và pool ổn định,
+ba GET liên tiếp không xen request khác sẽ đi qua đủ ba node, thứ tự bắt đầu tùy lúc.
+
+```powershell
+$lb = 'http://<TS_LAPTOP_A>:8080'
+1..3 | ForEach-Object { Invoke-RestMethod "$lb/" } |
+    Format-Table node_name, client_ip, peer_ip
+```
+
+`client_ip` là IP Tailscale của Thịnh. `peer_ip` là IP kết nối TCP của LB.
+Agent và nftables trên VM vẫn thấy IP của LB ở tầng mạng.
+
+**Xuất báo cáo đơn hàng**. Thịnh gửi một yêu cầu trên PowerShell.
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "$lb/reports/orders/export"
+```
+
+Hai tiến trình xử lý các lô đơn hàng mẫu, xuất CSV và nén gzip tối đa 30 giây.
+Mỗi tiến trình chỉ giữ lô nén gần nhất. Tệp mẫu ở
+`/reports/orders/latest.csv.gz` trên đúng backend đã xử lý. Theo dõi máy
+có tên trong trường `node` ở **Máy chủ** và **Sự cố an ninh**. CPU toàn VM
+cần đạt 80% (nghiêm trọng từ 95%) trong ba mẫu liên tiếp. Chờ bài CPU kết thúc.
+
+**Nạp trước danh mục sản phẩm**. Thịnh gửi một yêu cầu riêng.
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "$lb/catalog/preload"
+```
+
+Dịch vụ tạo các trang JSON từ dữ liệu mẫu, giữ tối đa 160 MiB dữ liệu trong
+cache tối đa 30 giây tính từ lúc bắt đầu. Trên cùng backend, `GET /catalog/products`
+trả trang đầu với header `X-Cache: HIT` khi có cache và `MISS` sau khi thu hồi.
+Mỗi lượt qua LB có thể chọn máy khác. Dùng trường `node` trong phản hồi POST
+để đối chiếu đúng máy trên dashboard.
+
+**Cài một lần khi dựng mới**. Dùng unit ở `deploy/lab/sentinelx-demo-workload.service`.
+Trên cả ba VM đặt `MemoryHigh=208M` và giữ `MemoryMax=768M` cho workload.
+Tạo file bổ sung `/etc/systemd/system/sentinelx-agent.service.d/resource.conf`
+với nội dung sau trên các VM dùng cgroup v2.
+
+```ini
+[Service]
+Environment=SENTINELX_MONITORED_MEMORY_UNIT=sentinelx-demo-workload.service
+```
+
+Cập nhật Controller trước Agent, chạy `sudo systemctl daemon-reload` rồi
+`sudo systemctl restart sentinelx-demo-workload sentinelx-agent`. Kiểm tra cả hai
+unit đã được enable. Mỗi lần sau, đăng nhập hai máy Windows, bật mạng và chờ
+LB hiển thị 3/3 khỏe. Dùng lại hai lệnh POST. Không cần chạy script đổi ngưỡng
+hoặc khởi động lại Controller.
+
+**Cách đọc cảnh báo**. Agent đo `memory.current / memory.high` của cả dịch vụ
+(kể cả tiến trình và chi phí bộ nhớ đệm). Khi ba mẫu liên tiếp đạt 85%,
+xem **RAM dịch vụ gần giới hạn**. Từ 95% là mức nghiêm trọng. RAM tổng VM
+vẫn đo riêng với ngưỡng 85% và 95%. Mặc định dự án mới chỉ cảnh báo.
+
+#### Tự phục hồi CPU và RAM cho SentinelX Demo
+
+Khi dựng lại, cài Controller, Agent và `lab/backend/app.py` cùng phiên bản. Sau khi cấu hình RAM như trên, từ thư mục gốc dự án trên từng VM Linux chạy một lần
+
+```bash
+sudo install -D -m 0644 deploy/multihost/70-recovery.conf /etc/systemd/system/sentinelx-demo-workload.service.d/70-recovery.conf
+sudo install -D -m 0644 deploy/multihost/70-workload-recovery.conf /etc/systemd/system/sentinelx-agent.service.d/70-workload-recovery.conf
+sudo systemctl daemon-reload
+sudo systemctl restart sentinelx-demo-workload sentinelx-agent
+sudo systemctl is-active sentinelx-demo-workload sentinelx-agent
+```
+
+Trong **Chính sách bảo vệ → Tài nguyên**, dùng công tắc **Tự động** ở từng dòng. Bật CPU để khởi động lại dịch vụ demo khi đủ điều kiện. Bật RAM để dọn bộ nhớ đệm danh mục. Tắt công tắc để chỉ ghi nhận cảnh báo cho các sự cố tiếp theo. Ổ đĩa luôn chỉ cảnh báo. Nút sửa dùng để chỉnh thời gian nghỉ và thời hạn chặn IP cho các chính sách mạng. Thiết lập được lưu theo dự án.
+
+1. Chạy `01-CPU-Xuat-bao-cao.cmd` một lần. Ghi lại tên máy do LB chọn. Khi đủ ba mẫu CPU cao và đúng tác vụ xuất báo cáo, dịch vụ khởi động lại trên máy đó. Báo cáo dở dang bị hủy. Agent kiểm tra PID mới và HTTP health.
+2. Sau khi dịch vụ khỏe, chạy `02-RAM-Nap-danh-muc.cmd` một lần. Khi RAM dịch vụ vượt ngưỡng đủ ba mẫu, ứng dụng giải phóng danh mục và vẫn giữ PID.
+3. Đối chiếu **Sự cố an ninh → Chi tiết** và **Nhật ký sự kiện**. Chỉ tính là tự phục hồi khi Agent xác nhận đã thực thi. Tác vụ tự dừng sau 30 giây cũng làm tài nguyên giảm. Cả hai thao tác đều không chặn IP.
+4. Nếu thử lại trên cùng máy, chờ hết thời gian nghỉ của từng chính sách kể từ lần cấp lệnh trước (CPU 5 phút, RAM 3 phút với cấu hình demo). Bộ phát hiện cũng có khoảng nghỉ 60 giây. Sự cố tự đóng sau khoảng 120 giây có mẫu bình thường.
+
+
+Muốn dừng sớm, trên console của đúng VM chạy
+`curl -fsS -X POST http://127.0.0.1:8080/stress/reset`.
+
+#### Ghi rõ vai trò của IP trong danh sách an toàn
+
+Khi build dashboard, có thể truyền `VITE_PROTECTED_ADDRESS_LABELS` qua `build.args` của dịch vụ `sentinelx_dashboard`. Giá trị là chuỗi JSON ánh xạ CIDR trong `SENTINELX_SAFETY__PROTECTED_CIDRS` sang tên hiển thị công khai, ví dụ `'{"192.0.2.10/32":"Máy quản trị · Kết nối qua Tailscale"}'`. Xác minh IP của từng card bằng `Get-NetIPAddress -AddressFamily IPv4` trên Windows. Khi đổi IP, cập nhật nhãn và build lại dashboard. Nhãn chỉ mô tả các mục Controller đã bảo vệ.
+
+#### Dựng lại đường vào LB qua Tailscale
+
+- Laptop A giữ cổng HTTP của LB trên loopback. Gắn
+  `deploy/multihost/lb-ingress.conf.template` vào
+  `/etc/nginx/templates/lb-ingress.conf.template:ro` của Nginx dashboard.
+  Publish thêm `127.0.0.1:18080:18080`. Đặt `SENTINELX_LB_UPSTREAM=sentinelx_lb:8080`.
+- Cấp cùng một `SENTINELX_LB_INGRESS_TOKEN` ngẫu nhiên (64 ký tự hex) cho
+  Nginx và LB qua môi trường riêng. Không lưu token trong Git. Nginx ghi đè
+  IP do client tự khai. LB xác thực ingress và loại token trước khi chuyển tiếp.
+- Trên Laptop A dùng `tailscale serve --bg --tcp=8080 --proxy-protocol=2 tcp://127.0.0.1:18080`.
+  Cổng này ẩn `/lb/*`. Chạy preflight quản trị tại Laptop A bằng `http://127.0.0.1:8080`.
+- Đặt `SENTINELX_LAB_TRUSTED_LB_IP=<TS_LAPTOP_A>` trong service workload
+  của từng VM và restart service. Chỉ tin IP chuyển tiếp khi peer khớp.
 
 Stress API chỉ dùng trên mạng lab, không phải endpoint ứng dụng production. Test LB
 ejection bằng `sudo systemctl stop sentinelx-demo-workload` trên VM02; không dừng

@@ -84,7 +84,18 @@ class NetworkTelemetryService:
                 )
                 events = await self._detection_service.evaluate_network_windows(
                     node_id=request.node_id,
-                    windows=saved,
+                    # A local source cannot be an incoming attacker. Never upgrade
+                    # unknown evidence to inbound just because it is not local.
+                    windows=[
+                        window.model_copy(update={
+                            "features": [
+                                feature for feature in window.features
+                                if str(feature.source_ip) not in node_resp.host_addresses()
+                                and feature.direction != "outbound"
+                            ]
+                        })
+                        for window in saved
+                    ],
                     profile=active_profile,
                 )
                 # Correlate events into Incidents and evaluate Defense Policies (Milestone M5)
@@ -99,7 +110,7 @@ class NetworkTelemetryService:
                         extra_protected = [
                             c
                             for c in (
-                                extract_unicast_ip_cidr(node_resp.ip_address),
+                                *(extract_unicast_ip_cidr(ip) for ip in node_resp.host_addresses()),
                                 self._default_lb_cidr,
                             )
                             if c

@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
-import { Activity, Check, KeyRound, Pencil, Server, Trash2, X } from "lucide-react";
-import type { Node } from "../types";
+import { Check, KeyRound, Pencil, Server, Trash2, X } from "lucide-react";
+import type { MetricSample, Node } from "../types";
+import type { ResourceStatus } from "../overview";
 import { createEnrollmentToken } from "../api";
 import { getDefaultAgentControllerUrl } from "../agentInstall";
 import {
@@ -8,54 +9,71 @@ import {
   formatDiskUsage,
   formatMemoryUsage,
   getNodeHardware,
+  hasLiveResources,
   healthLabels,
-  isValidIpLiteral,
+  nodeLabel,
+  nodeAddresses,
   nodeHealth,
   formatPercent,
   validMetric,
 } from "../presentation";
 import { AgentInstallSection } from "./AgentInstallSection";
+import { TelemetryChart } from "./TelemetryChart";
 import { Modal } from "./Modal";
 import { useAgentBundleInfo } from "./useAgentBundleInfo";
 
 interface Props {
   node: Node | null;
+  resourceStatus?: ResourceStatus;
   isOpen: boolean;
+  samples: MetricSample[];
+  historyRequest: { loading: boolean; error: string | null } | null;
+  loadHistory: (nodeId: string, limit: number) => Promise<void>;
   onClose: () => void;
-  onInspectMetrics?: (node: Node) => void;
   onUpdateNode?: (
     nodeId: string,
-    payload: { hostname?: string; ip_address?: string },
+    payload: { display_name: string | null },
   ) => Promise<Node>;
   onDeleteNode?: (nodeId: string) => Promise<void>;
 }
 export function NodeDetailModal({
   node,
+  resourceStatus,
   isOpen,
+  samples,
+  historyRequest,
+  loadHistory,
   onClose,
-  onInspectMetrics,
   onUpdateNode,
   onDeleteNode,
 }: Props) {
   const id = useId();
+  const [tab, setTab] = useState<"info" | "history">("info");
+  const [limit, setLimit] = useState(30);
   const [token, setToken] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [controllerUrl, setControllerUrl] = useState(getDefaultAgentControllerUrl);
   const [isEditing, setIsEditing] = useState(false);
-  const [editHostname, setEditHostname] = useState(node?.hostname ?? "");
-  const [editIp, setEditIp] = useState(node?.ip_address ?? "");
+  const [editName, setEditName] = useState("");
   const [editError, setEditError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const { bundleInfo, bundleLoading } = useAgentBundleInfo(Boolean(isOpen && node));
+  const needsEnrollment = node?.status === "unenrolled";
+  const { bundleInfo, bundleLoading } = useAgentBundleInfo(isOpen && needsEnrollment);
 
   if (!isOpen || !node) return null;
+  const status = resourceStatus ?? { health: nodeHealth(node), label: healthLabels[nodeHealth(node)] };
+  const activeTab = needsEnrollment ? "info" : tab;
+  const selectTab = (next: typeof tab) => {
+    if (loading || activeTab === next) return;
+    setConfirmDelete(false);
+    setTab(next);
+    if (next === "history") void loadHistory(node.id, 120);
+  };
   const close = () => {
     if (!loading) onClose();
   };
   const openEdit = () => {
-    setEditHostname(node.hostname);
-    setEditIp(node.ip_address);
+    setEditName(node.display_name ?? "");
     setEditError(null);
     setConfirmDelete(false);
     setIsEditing(true);
@@ -63,20 +81,11 @@ export function NodeDetailModal({
   const saveEdit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!onUpdateNode) return;
-    const trimmedHost = editHostname.trim();
-    const trimmedIp = editIp.trim();
-    if (!trimmedHost) {
-      setEditError("Hostname không được để trống.");
-      return;
-    }
-    if (!isValidIpLiteral(trimmedIp)) {
-      setEditError("Địa chỉ IP không hợp lệ (nhập địa chỉ IPv4 hoặc IPv6 cụ thể).");
-      return;
-    }
+    const displayName = editName.trim() || null;
     try {
       setLoading(true);
       setEditError(null);
-      await onUpdateNode(node.id, { hostname: trimmedHost, ip_address: trimmedIp });
+      await onUpdateNode(node.id, { display_name: displayName });
       setIsEditing(false);
     } catch (cause) {
       setEditError(
@@ -104,25 +113,21 @@ export function NodeDetailModal({
     try {
       setLoading(true);
       setError(null);
-      setToken(await createEnrollmentToken(node.id, 24));
+      setToken(await createEnrollmentToken(node.id, 1));
     } catch {
-      setError("Không cấp được token. Kiểm tra kết nối Controller và thử lại.");
+      setError("Không tạo được lệnh. Kiểm tra kết nối Controller và thử lại.");
     } finally {
       setLoading(false);
     }
   };
-  const runtime = node.agent_capabilities?.runtime_status as Record<string, unknown> | undefined;
-  const readinessLabel = (value: unknown) => ({
-    ready: "Sẵn sàng", starting: "Đang khởi động", disabled: "Đã tắt", degraded: "Cần kiểm tra",
-  })[String(value)] ?? "Chưa có báo cáo";
   return (
-    <Modal onClose={close} labelledBy={`${id}-title`}>
+    <Modal className="node-detail-modal" onClose={close} labelledBy={`${id}-title`}>
       <div className="modal-header">
         <div>
           <span className="modal-eyebrow">
             <Server size={15} /> Chi tiết máy chủ
           </span>
-          <h2 id={`${id}-title`}>{node.hostname}</h2>
+          <h2 id={`${id}-title`}>{nodeLabel(node)}</h2>
         </div>
         <button
           className="icon-button"
@@ -133,21 +138,41 @@ export function NodeDetailModal({
           <X size={19} />
         </button>
       </div>
-      <div className="modal-body">
-        <section className="feedback-banner" aria-label="Khả năng vận hành Agent">
-          <div>
-            <strong>Khả năng vận hành Agent</strong>
-            <p>Tài nguyên: {readinessLabel(runtime?.resource)} · Capture: {readinessLabel(runtime?.network)} · Firewall: {readinessLabel(runtime?.executor)}</p>
-            {runtime?.network === "degraded" && (
-              <p>Capture gặp lỗi ({String(runtime.network_error ?? "không xác định")}). Kiểm tra interface, libpcap và quyền service.</p>
-            )}
-            <p>Heartbeat xác nhận kết nối. Firewall cần chế độ nftables và báo sẵn sàng.</p>
-          </div>
-        </section>
+      {!needsEnrollment && (
+        <div className="node-detail-tabs" role="tablist" aria-label="Chi tiết máy chủ">
+          {(["info", "history"] as const).map(key => (
+            <button
+              key={key}
+              id={`${id}-${key}-tab`}
+              type="button"
+              className={`segmented-tab${activeTab === key ? " active" : ""}`}
+              role="tab"
+              aria-selected={activeTab === key}
+              aria-controls={`${id}-${key}-panel`}
+              tabIndex={activeTab === key ? 0 : -1}
+              disabled={loading}
+              onClick={() => selectTab(key)}
+              onKeyDown={event => {
+                if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                event.preventDefault();
+                const next = event.key === "Home" ? "info" : event.key === "End" ? "history"
+                  : key === "info" ? "history" : "info";
+                selectTab(next);
+                document.getElementById(`${id}-${next}-tab`)?.focus();
+              }}
+            >
+              {key === "info" ? "Thông tin" : "Lịch sử tài nguyên"}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="modal-body" id={`${id}-info-panel`} hidden={activeTab !== "info"}
+        role={needsEnrollment ? undefined : "tabpanel"}
+        aria-labelledby={needsEnrollment ? undefined : `${id}-info-tab`}>
         <div className="host-detail-summary">
-          <span className={`status-badge ${nodeHealth(node)}`}>
+          <span className={`status-badge ${status.health}`} title={status.detail}>
             <i />
-            {healthLabels[nodeHealth(node)]}
+            {status.label}
           </span>
           {onUpdateNode && !isEditing && (
             <button
@@ -157,55 +182,31 @@ export function NodeDetailModal({
               disabled={loading}
             >
               <Pencil size={13} />
-              Sửa Hostname / IP
+              Đổi tên hiển thị
             </button>
           )}
         </div>
-        {isEditing ? (
+        {isEditing && (
           <form className="node-inline-edit-panel" onSubmit={(e) => void saveEdit(e)} noValidate>
-            <div className="node-inline-edit-grid">
-              <div className="form-group">
-                <label htmlFor={`${id}-edit-host`}>Hostname</label>
-                <input
-                  id={`${id}-edit-host`}
-                  className="form-input"
-                  type="text"
-                  maxLength={36}
-                  value={editHostname}
-                  onChange={(e) => setEditHostname(e.target.value)}
-                  aria-invalid={Boolean(editError)}
-                  aria-describedby={editError ? `${id}-edit-err` : undefined}
-                  disabled={loading}
-                  required
-                />
-              </div>
-              <div className="form-group">
-                <label htmlFor={`${id}-edit-ip`}>Địa chỉ IP (LAN / Tailscale)</label>
-                <input
-                  id={`${id}-edit-ip`}
-                  className="form-input font-mono"
-                  type="text"
-                  maxLength={45}
-                  value={editIp}
-                  onChange={(e) => {
-                    const nextVal = e.target.value;
-                    setEditIp(nextVal);
-                    if (editError && isValidIpLiteral(nextVal.trim())) {
-                      setEditError(null);
-                    }
-                  }}
-                  onBlur={() => {
-                    const trimmed = editIp.trim();
-                    if (trimmed && !isValidIpLiteral(trimmed)) {
-                      setEditError("Địa chỉ IP không hợp lệ (nhập địa chỉ IPv4 hoặc IPv6 cụ thể).");
-                    }
-                  }}
-                  aria-invalid={Boolean(editError)}
-                  aria-describedby={editError ? `${id}-edit-err` : undefined}
-                  disabled={loading}
-                  required
-                />
-              </div>
+            <div className="form-group">
+              <label htmlFor={`${id}-name`}>Tên hiển thị</label>
+              <input
+                id={`${id}-name`}
+                className="form-input"
+                type="text"
+                maxLength={60}
+                value={editName}
+                placeholder={node.hostname}
+                onChange={(e) => {
+                  setEditName(e.target.value);
+                  setEditError(null);
+                }}
+                aria-invalid={Boolean(editError)}
+                aria-describedby={editError ? `${id}-edit-err` : `${id}-hint`}
+                disabled={loading}
+                autoFocus
+              />
+              <small id={`${id}-hint`}>Để trống để dùng lại hostname của máy chủ.</small>
             </div>
             {editError && (
               <p id={`${id}-edit-err`} className="form-error" role="alert">
@@ -213,7 +214,8 @@ export function NodeDetailModal({
               </p>
             )}
             <div className="node-inline-edit-actions">
-              <button type="submit" className="btn btn-primary btn-sm" disabled={loading}>
+              <button type="submit" className="btn btn-primary btn-sm"
+                disabled={loading || (editName.trim() || null) === (node.display_name ?? null)}>
                 <Check size={14} />
                 {loading ? "Đang lưu…" : "Lưu thay đổi"}
               </button>
@@ -230,86 +232,118 @@ export function NodeDetailModal({
               </button>
             </div>
           </form>
-        ) : (
-          <dl className="detail-properties">
-            <div>
-              <dt>Mã máy chủ</dt>
-              <dd className="font-mono">{node.id}</dd>
-            </div>
-            <div>
-              <dt>Địa chỉ IP</dt>
-              <dd className="font-mono">{node.ip_address}</dd>
-            </div>
-            <div>
-              <dt>Phản hồi gần nhất</dt>
-              <dd>
-                {node.last_seen
-                  ? new Date(node.last_seen).toLocaleString("vi-VN")
-                  : "Chưa có phản hồi"}
-              </dd>
-            </div>
-          </dl>
         )}
-        <div className="detail-resource-grid">
+        <dl className="detail-properties">
           <div>
-            <span>CPU</span>
-            <strong className="font-mono">{formatPercent(node.latestCpu)}</strong>
-            {validMetric(node.latestCpu) && getNodeHardware(node).cpuCores !== undefined && (
-              <small>{formatCpuUsage(node.latestCpu, getNodeHardware(node).cpuCores)}</small>
-            )}
+            <dt>Hostname</dt>
+            <dd className="font-mono">{needsEnrollment && !node.ip_address ? "Chờ Agent" : node.hostname}</dd>
           </div>
           <div>
-            <span>Bộ nhớ RAM</span>
-            <strong className="font-mono">{formatPercent(node.latestMemory)}</strong>
-            {validMetric(node.latestMemory) && getNodeHardware(node).totalMemoryBytes !== undefined && (
-              <small>{formatMemoryUsage(node.latestMemory, getNodeHardware(node).totalMemoryBytes)}</small>
-            )}
+            <dt>Mã máy chủ</dt>
+            <dd className="font-mono">{node.id}</dd>
           </div>
           <div>
-            <span>Dung lượng ổ đĩa</span>
-            <strong className="font-mono">{formatPercent(node.latestDisk)}</strong>
-            {validMetric(node.latestDisk) ? (
-              getNodeHardware(node).totalDiskBytes !== undefined && (
-                <small>{formatDiskUsage(node.latestDisk, getNodeHardware(node).totalDiskBytes)}</small>
-              )
-            ) : (
-              <small>Không có dữ liệu ổ đĩa</small>
+            <dt>Địa chỉ IP</dt>
+            <dd className="font-mono">{nodeAddresses(node).join(", ") || "Chưa có IP"}</dd>
+          </div>
+          {node.os_info && <div><dt>Hệ điều hành</dt><dd>{node.os_info}</dd></div>}
+          {node.lb_role === "lb_backend" && <div>
+            <dt>IP và cổng nhận tải</dt>
+            <dd className="font-mono">{node.lb_backend_ip || node.ip_address} · {node.lb_backend_port}</dd>
+          </div>}
+          <div>
+            <dt>Phản hồi gần nhất</dt>
+            <dd>
+              {node.last_seen
+                ? new Date(node.last_seen).toLocaleString("vi-VN")
+                : "Chưa có phản hồi"}
+            </dd>
+          </div>
+        </dl>
+        {hasLiveResources(node) && (
+          <div className="detail-resource-grid">
+            <div>
+              <span>CPU</span>
+              <strong className="font-mono">{formatPercent(node.latestCpu)}</strong>
+              {validMetric(node.latestCpu) && getNodeHardware(node).cpuCores !== undefined && (
+                <small>{formatCpuUsage(node.latestCpu, getNodeHardware(node).cpuCores)}</small>
+              )}
+            </div>
+            <div>
+              <span>Bộ nhớ RAM</span>
+              <strong className="font-mono">{formatPercent(node.latestMemory)}</strong>
+              {validMetric(node.latestMemory) && getNodeHardware(node).totalMemoryBytes !== undefined && (
+                <small>{formatMemoryUsage(node.latestMemory, getNodeHardware(node).totalMemoryBytes)}</small>
+              )}
+            </div>
+            <div>
+              <span>Dung lượng ổ đĩa</span>
+              <strong className="font-mono">{formatPercent(node.latestDisk)}</strong>
+              {validMetric(node.latestDisk) ? (
+                getNodeHardware(node).totalDiskBytes !== undefined && (
+                  <small>{formatDiskUsage(node.latestDisk, getNodeHardware(node).totalDiskBytes)}</small>
+                )
+              ) : (
+                <small>Không có dữ liệu ổ đĩa</small>
+              )}
+            </div>
+          </div>
+        )}
+        {error && <p className="form-error" role="alert">{error}</p>}
+        {needsEnrollment && (
+          <div className="token-section">
+            <div className="token-section-header">
+              <h3>
+                <KeyRound size={16} aria-hidden="true" /> Cài đặt Agent
+              </h3>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={generate}
+                disabled={loading}
+              >
+                {loading ? "Đang tạo…" : token ? "Tạo lại lệnh" : "Tạo lệnh cài đặt"}
+              </button>
+            </div>
+            {token && (
+              <AgentInstallSection
+                nodeId={node.id}
+                token={token}
+                controllerUrl={bundleInfo?.controller_url || getDefaultAgentControllerUrl()}
+                bundleInfo={bundleInfo}
+                bundleLoading={bundleLoading}
+              />
             )}
           </div>
-        </div>
-        <div className="token-section">
-          <div className="token-section-header">
-            <h3>
-              <KeyRound size={16} /> Token đăng ký Agent
-            </h3>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={generate}
-              disabled={loading}
-            >
-              {loading ? "Đang cấp token…" : token ? "Cấp lại token" : "Tạo token"}
-            </button>
-          </div>
-          {error && (
-            <p className="form-error" role="alert">
-              {error}
-            </p>
-          )}
-          {token && (
-            <AgentInstallSection
-              nodeId={node.id}
-              token={token}
-              controllerUrl={controllerUrl}
-              onControllerUrlChange={setControllerUrl}
-              bundleInfo={bundleInfo}
-              bundleLoading={bundleLoading}
-            />
-          )}
-        </div>
+        )}
       </div>
+      {!needsEnrollment && (
+        <div className="modal-body node-history" id={`${id}-history-panel`}
+          role="tabpanel" aria-labelledby={`${id}-history-tab`} hidden={activeTab !== "history"}>
+          {activeTab === "history" && (
+            <>
+              <div className="node-history-controls">
+                <span className={`status-badge ${status.health}`} title={status.detail}>
+                  <i />{status.label}
+                </span>
+                <select aria-label="Số mẫu dữ liệu" value={limit}
+                  onChange={event => setLimit(Number(event.target.value))}>
+                  {[30, 60, 120].map(n => <option key={n} value={n}>{n} mẫu gần nhất</option>)}
+                </select>
+              </div>
+              <TelemetryChart
+                selectedNode={node}
+                samples={samples.slice(-limit)}
+                isLoading={Boolean(historyRequest?.loading && !samples.length)}
+                error={historyRequest?.error}
+                onRetry={() => void loadHistory(node.id, 120)}
+              />
+            </>
+          )}
+        </div>
+      )}
       <div className="modal-actions node-detail-footer">
-        {onDeleteNode && (
+        {activeTab === "info" && onDeleteNode && !isEditing && (
           <div className="node-delete-zone">
             {confirmDelete ? (
               <>
@@ -345,17 +379,6 @@ export function NodeDetailModal({
           </div>
         )}
         <div className="node-detail-main-actions">
-          {onInspectMetrics && (
-            <button
-              type="button"
-              className="btn btn-outline"
-              onClick={() => onInspectMetrics(node)}
-              disabled={loading}
-            >
-              <Activity size={15} />
-              Xem mẫu dữ liệu
-            </button>
-          )}
           <button
             type="button"
             className="btn btn-outline"

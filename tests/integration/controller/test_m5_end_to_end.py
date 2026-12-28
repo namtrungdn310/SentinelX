@@ -174,6 +174,10 @@ async def test_m5_end_to_end_telemetry_detection_incident_policy_flow(
         assert detail_data["id"] == incident_id
         assert len(detail_data["events"]) >= 1
 
+        assert incident["latest_decision"] == detail_data["decisions"][0]
+        assert "snapshot" not in incident["latest_decision"]
+        assert incident["latest_decision"]["status"] == "ACTION_AUTHORIZED"
+
         # 6. Resolve the incident
         patch_res = await client.patch(
             f"/api/v1/incidents/{incident_id}",

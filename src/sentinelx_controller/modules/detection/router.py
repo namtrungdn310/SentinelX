@@ -37,7 +37,7 @@ def get_detection_service(
         repository=repo,
         engine=engine,
         realtime_hub=realtime_hub,
-        publisher=CommittedPublisher(background_tasks, realtime_hub),
+        publisher=CommittedPublisher(background_tasks, realtime_hub, session),
     )
 
 

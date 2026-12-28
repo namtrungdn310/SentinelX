@@ -23,9 +23,10 @@ export function Modal({
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const selector =
-      'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea, [tabindex="0"]';
+      'button:not([disabled]), a[href], summary, input:not([disabled]), select:not([disabled]), textarea, [tabindex="0"]';
     const controls = () =>
-      Array.from(ref.current?.querySelectorAll<HTMLElement>(selector) ?? []);
+      Array.from(ref.current?.querySelectorAll<HTMLElement>(selector) ?? [])
+        .filter(control => control.tabIndex >= 0 && !control.closest("[hidden]"));
     (
       ref.current?.querySelector<HTMLElement>("[data-autofocus]") ??
       controls()[0] ??

@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
 
+from sentinelx_common.contracts.command_parameters import WORKLOAD_ACTIONS
 from sentinelx_common.contracts.policy import PolicyActionType
 from sentinelx_common.contracts.realtime import (
     RealtimeEventType,
@@ -139,7 +140,7 @@ class TelemetryService:
                     extra_protected = [
                         c
                         for c in (
-                            extract_unicast_ip_cidr(node_resp.ip_address),
+                            *(extract_unicast_ip_cidr(ip) for ip in node_resp.host_addresses()),
                             self._default_lb_cidr,
                         )
                         if c
@@ -156,6 +157,9 @@ class TelemetryService:
                                 event=ev,
                                 controller_ip=self._controller_ip,
                                 extra_protected_cidrs=extra_protected,
+                                supported_actions=node_resp.agent_capabilities.get(
+                                    "supported_actions", []
+                                ),
                             )
                             if (
                                 res.authorized
@@ -173,6 +177,11 @@ class TelemetryService:
                                         else None
                                     ),
                                     command_payload={
+                                        "target": res.target,
+                                        "observed_at": ensure_utc(ev.detected_at).isoformat(),
+                                    }
+                                    if res.action_type in WORKLOAD_ACTIONS
+                                    else {
                                         "target": res.target,
                                         "duration_seconds": res.duration_seconds,
                                     },

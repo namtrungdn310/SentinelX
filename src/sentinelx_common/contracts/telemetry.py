@@ -9,6 +9,18 @@ from pydantic import AwareDatetime, Field, field_validator
 from sentinelx_common.contracts.base import SentinelXBaseModel
 
 
+class ServiceMemory(SentinelXBaseModel):
+    """One monitored systemd unit, measured from cgroup v2 by the agent."""
+
+    unit: str = Field(pattern=r"^[a-zA-Z0-9_.@-]{1,120}\.service$")
+    current_bytes: int = Field(ge=0)
+    high_bytes: int = Field(gt=0)
+
+    @property
+    def percent(self) -> float:
+        return min(100.0, 100 * self.current_bytes / self.high_bytes)
+
+
 class MetricSample(SentinelXBaseModel):
     """Single measurement of machine metrics at one moment."""
 
@@ -34,6 +46,7 @@ class MetricSample(SentinelXBaseModel):
         le=100.0,
         description="RAM usage percentage from 0.0 to 100.0",
     )
+    service_memory: ServiceMemory | None = None
     disk_percent: float | None = Field(
         default=None,
         ge=0.0,

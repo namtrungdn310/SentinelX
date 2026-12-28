@@ -45,6 +45,7 @@ export function buildLinuxBundleCommand(params: {
   controllerUrl: string;
   nodeId: string;
   bundleInfo: AgentBundleInfo | null;
+  token?: string;
   options?: LinuxBundleInstallOptions;
 }): string {
   const baseUrl = normalizeControllerBaseUrl(params.controllerUrl);
@@ -52,6 +53,37 @@ export function buildLinuxBundleCommand(params: {
   const downloadUrl = `${baseUrl}${downloadPath.startsWith("/") ? "" : "/"}${downloadPath}`;
   const opts = params.options;
   const iface = sanitizeLinuxInterface(opts?.networkInterface);
+
+  if (params.token) {
+    const info = params.bundleInfo;
+    if (!info?.available || !info.release || !info.filename || !info.sha256) {
+      throw new Error("Chưa có gói Agent đã xác minh");
+    }
+    const flags = [
+      "sudo python3 manage.py install",
+      "--controller-url", shellQuote(baseUrl),
+      "--node-id", shellQuote(params.nodeId),
+      '--uv "$(command -v uv)"',
+      '--token-file "$work/token"',
+    ];
+    if (opts?.enableCapture) {
+      flags.push("--enable-capture");
+      if (iface) flags.push("--network-interface", shellQuote(iface));
+    }
+    if (opts?.enableDefense) flags.push("--enable-defense");
+    // One subshell. Ignore-space shells omit it from history. Never put the token in sudo argv.
+    const steps = [
+      "set -eu", "umask 077", "sudo -v",
+      'command -v uv >/dev/null || { echo "uv is required" >&2; exit 1; }',
+      'work=$(mktemp -d)', `trap 'rm -rf -- "$work"' EXIT`, 'cd "$work"',
+      `curl -fsSL -o agent.tar.gz ${shellQuote(downloadUrl)}`,
+      `echo ${shellQuote(info.sha256 + "  agent.tar.gz")} | sha256sum -c -`,
+      "tar -xzf agent.tar.gz", `cd ${shellQuote("sentinelx-agent-" + info.release)}`,
+      `printf '%s' ${shellQuote(params.token)} > "$work/token"`,
+      "umask 022", flags.join(" "),
+    ];
+    return ` ( ${steps.join("; ")} )`;
+  }
 
   // A failed download/checksum/install aborts the whole pasted block.
   const lines: string[] = ["(", "set -eu"];
@@ -129,4 +161,20 @@ export function buildDevUvCommand(params: {
   }
   envLines.push("uv run python -m sentinelx_agent.main");
   return envLines.join("\n");
+}
+
+export function agentSetupError(controllerUrl: string, bundle: AgentBundleInfo | null) {
+  try {
+    const url = new URL(controllerUrl);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+        url.search || url.hash || /^(localhost\.?|127\..*|0\.0\.0\.0|\[::1?\])$/i.test(url.hostname)) {
+      return "Cần cấu hình địa chỉ Controller mà máy Linux có thể truy cập qua LAN hoặc Tailscale.";
+    }
+  } catch {
+    return "Địa chỉ Controller chưa hợp lệ.";
+  }
+  if (!bundle?.available || !bundle.filename || !bundle.release || !bundle.sha256?.match(/^[a-f0-9]{64}$/i)) {
+    return "Chưa tải được thông tin gói Agent. Kiểm tra Controller rồi mở lại cửa sổ này.";
+  }
+  return null;
 }

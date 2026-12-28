@@ -6,6 +6,8 @@ from typing import Literal
 
 from sentinelx_common.contracts.command_parameters import (
     SUPPORTED_ACTIONS,
+    WORKLOAD_ACTIONS,
+    WORKLOAD_UNIT,
     is_protected_system_service,
 )
 from sentinelx_common.contracts.detection import (
@@ -64,6 +66,7 @@ class PolicyEngine:
         last_authorized_at: datetime | None = None,
         protected_cidrs: list[str] | None = None,
         now: datetime | None = None,
+        supported_actions: list[str] | None = None,
     ) -> PolicyEvaluationResult:
         current = now or datetime.now(UTC)
         if event.attacker_ip:
@@ -143,7 +146,45 @@ class PolicyEngine:
                     reason="Automatic blocking requires eligible inbound evidence",
                 )
         action = PolicyActionType(policy.action_type)
-        if action == PolicyActionType.ADAPTIVE:
+        if action in WORKLOAD_ACTIONS:
+            details = event.details
+            ctx = details.extra_context
+            cpu = action == PolicyActionType.RESTART_WORKLOAD
+            attributable = (
+                isinstance(details, ResourceAnomalyDetail)
+                and details.consecutive_samples >= 3
+                and WORKLOAD_ACTIONS[action] == event.detector_name
+                and not event.attacker_ip
+                and (
+                    (
+                        cpu
+                        and details.metric_name == "cpu_percent"
+                        and ctx.get("cgroup") == WORKLOAD_UNIT
+                        and _resolve_dominant_process(event, "cpu")
+                        == WORKLOAD_UNIT.removesuffix(".service")
+                        and isinstance(ctx.get("process_cpu_percent"), (int, float))
+                        and ctx["process_cpu_percent"] >= 40
+                    )
+                    or (
+                        not cpu
+                        and details.metric_name == "service_memory_percent"
+                        and ctx.get("service_unit") == WORKLOAD_UNIT
+                    )
+                )
+            )
+            if (
+                not attributable
+                or action not in (supported_actions or [])
+                or policy.target_params
+                or policy.cooldown_seconds < 30
+                # Allow VM clock drift. The Agent also checks age on the sampling clock.
+                or not -10 <= (current - ensure_utc(event.detected_at)).total_seconds() <= 15
+            ):
+                action = PolicyActionType.ALERT_ONLY
+                target = str(event.node_id)
+            else:
+                target = WORKLOAD_UNIT
+        elif action == PolicyActionType.ADAPTIVE:
             if event.detector_name == "memory_exhaustion_detector":
                 dominant = _resolve_dominant_process(event, "memory")
                 if dominant is not None:
@@ -246,5 +287,9 @@ class PolicyEngine:
             target=target,
             duration_seconds=duration,
             is_auto_execute=bool(policy.is_auto_execute),
-            reason=f"Authorized by policy '{policy.name}'",
+            reason=(
+                "Alert only: missing recent workload evidence or Agent capability"
+                if policy.action_type in WORKLOAD_ACTIONS and action == PolicyActionType.ALERT_ONLY
+                else f"Authorized by policy '{policy.name}'"
+            ),
         )

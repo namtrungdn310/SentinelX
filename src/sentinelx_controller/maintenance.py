@@ -44,11 +44,11 @@ async def run_supervisor_tick(
     """Run one periodic recovery scan and stale-node offline sweep."""
     hub = realtime_hub or get_realtime_hub()
     bg_tasks = BackgroundTasks()
-    publisher = CommittedPublisher(bg_tasks, hub)
     detection_engine = DetectionEngine(**settings.detection.model_dump())
     policy_engine = PolicyEngine()
 
     async with session_factory.begin() as session:
+        publisher = CommittedPublisher(bg_tasks, hub, session)
         project_service = ProjectService(ProjectRepository(session))
         node_service = NodeService(
             NodeRepository(session),

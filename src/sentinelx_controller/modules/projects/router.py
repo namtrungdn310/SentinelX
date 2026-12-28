@@ -7,6 +7,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinelx_common.contracts.projects import ProjectCreateRequest, ProjectResponse
 from sentinelx_controller.infrastructure.database.session import get_db_session
+from sentinelx_controller.infrastructure.realtime.publisher import (
+    CommittedPublisher,
+    get_publisher,
+    notify_change,
+)
 from sentinelx_controller.modules.projects.repository import ProjectRepository
 from sentinelx_controller.modules.projects.service import ProjectService
 
@@ -15,11 +20,18 @@ router = APIRouter(prefix="/projects", tags=["projects"])
 
 def get_project_service(
     request: Request,
+    publisher: Annotated[CommittedPublisher, Depends(get_publisher)],
     session: Annotated[AsyncSession, Depends(get_db_session, scope="function")],
 ) -> ProjectService:
     """Dependency that provides ProjectService with active database session."""
     repository = ProjectRepository(session)
-    return ProjectService(repository, request.app.state.settings.default_lb_url)
+    settings = request.app.state.settings
+    return ProjectService(
+        repository,
+        settings.default_lb_url,
+        allow_custom_lb_urls=settings.allow_custom_lb_urls,
+        publisher=publisher,
+    )
 
 
 @router.post(
@@ -27,6 +39,7 @@ def get_project_service(
     response_model=ProjectResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Create a new project",
+    dependencies=[Depends(notify_change("inventory"))],
 )
 async def create_project(
     request: ProjectCreateRequest,

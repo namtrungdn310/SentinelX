@@ -1,12 +1,27 @@
 """Unit tests for RealResourceCollector."""
 
 from datetime import UTC
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
 from sentinelx_agent.collectors.base import MetricCollector
-from sentinelx_agent.collectors.real import RealResourceCollector
+from sentinelx_agent.collectors.real import RealResourceCollector, read_service_memory
+
+
+def test_cgroup_memory_budget(tmp_path: Path) -> None:
+    unit = "orders.service"
+    path = tmp_path / unit
+    path.mkdir()
+    assert read_service_memory(unit, tmp_path) is None
+    (path / "memory.current").write_text("87")
+    (path / "memory.high").write_text("max")
+    assert read_service_memory(unit, tmp_path) is None
+    (path / "memory.high").write_text("100")
+    value = read_service_memory(unit, tmp_path)
+    assert value and value.percent == 87
+    assert read_service_memory("../orders.service", tmp_path) is None
 
 
 def test_real_collector_implements_protocol() -> None:
@@ -83,12 +98,34 @@ def test_real_collector_disk_error_is_missing(
     assert sample.disk_percent is None
 
 
-def test_cpu_uses_an_independent_sampling_window(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cpu_uses_full_interval_per_collector(monkeypatch: pytest.MonkeyPatch) -> None:
+    def counters(user: float, idle: float, wait: float, guest: float) -> MagicMock:
+        times = MagicMock()
+        times._asdict.return_value = dict(user=user, idle=idle, iowait=wait, guest=guest)
+        return times
+
+    monkeypatch.setattr(
+        "psutil.cpu_times",
+        MagicMock(side_effect=[
+            counters(10, 10, 1, 0),
+            counters(10.04, 19, 1.96, 0.02),
+            counters(10.04, 29, 1.96, 0.02),
+            counters(11.04, 38, 1.96, 0.02),
+        ]),
+    )
+    collector = RealResourceCollector()
+    assert collector.collect().cpu_percent == 0.4
+    assert collector.collect().cpu_percent == 0
+    assert collector.collect().cpu_percent == 10
+
+
+def test_cpu_no_elapsed_ticks_uses_bounded_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("psutil.cpu_times", MagicMock())
     cpu = MagicMock(return_value=42.5)
     monkeypatch.setattr("psutil.cpu_percent", cpu)
     collector = RealResourceCollector()
     assert collector.collect().cpu_percent == 42.5
-    cpu.assert_called_once_with(interval=0.1)
+    cpu.assert_called_once_with(interval=0.5)
 
 
 @pytest.mark.parametrize("missing", [None, OSError("Unavailable")])

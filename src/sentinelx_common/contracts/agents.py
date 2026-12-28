@@ -2,14 +2,30 @@
 Data models for Agent enrollment and heartbeat.
 """
 
+import ipaddress
 from datetime import datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import AfterValidator, Field
 
 from sentinelx_common.contracts.base import SentinelXBaseModel
 from sentinelx_common.contracts.defense import AgentCommandContract
+
+
+def interface_ip(value: str) -> str:
+    ip = ipaddress.ip_address(value)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if (
+        ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast
+        or ip.is_reserved or "%" in value or int(ip) == 0xFFFFFFFF
+    ):
+        raise ValueError("Expected a usable interface address")
+    return str(ip)
+
+
+InterfaceIP = Annotated[str, AfterValidator(interface_ip)]
 
 
 class EnrollmentStatus(StrEnum):
@@ -101,6 +117,7 @@ class AgentEnrollRequest(SentinelXBaseModel):
         max_length=255,
         description="Operating system description",
     )
+    addresses: list[InterfaceIP] | None = Field(default=None, max_length=32)
     hardware_info: dict[str, int] | None = Field(
         default=None,
         description="Host hardware capacity (cpu_cores, total_memory_bytes, total_disk_bytes)",
@@ -151,6 +168,14 @@ class AgentRuntimeStatus(SentinelXBaseModel):
     resource_observed_at: datetime | None = None
 
 
+class RunningCadence(SentinelXBaseModel):
+    """Agent-reported runtime values, independent of desired settings."""
+
+    telemetry: float = Field(gt=0)
+    window: int = Field(gt=0)
+    step: int = Field(gt=0)
+
+
 class HeartbeatRequest(SentinelXBaseModel):
     """Heartbeat message sent by Agent to show it is alive."""
 
@@ -178,8 +203,10 @@ class HeartbeatRequest(SentinelXBaseModel):
     )
     supported_actions: list[str] = Field(default_factory=list, max_length=16)
     runtime_status: AgentRuntimeStatus | None = None
+    running_cadence: RunningCadence | None = None
     executor_mode: str = Field(default="unknown", max_length=20)
     command_protocol_version: int = Field(default=1, ge=1, le=2)
+    addresses: list[InterfaceIP] | None = Field(default=None, max_length=32)
     hardware_info: dict[str, int] | None = Field(
         default=None,
         description="Optional host hardware capacity snapshot",

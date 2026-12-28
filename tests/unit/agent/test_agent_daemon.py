@@ -129,25 +129,22 @@ async def test_daemon_run_collects_and_sends_telemetry(tmp_path: Path) -> None:
         received_at=datetime.now(UTC),
         next_interval_seconds=7,
     )
-    mock_client.send_metrics.return_value = MetricBatchResponse(
-        status="ok",
-        processed_count=2,
-        received_at=datetime.now(UTC),
+    # Exercise the real batching loop independently of host process enumeration.
+    collector = MagicMock()
+    collector.collect.side_effect = lambda: MetricSample(
+        observed_at=datetime.now(UTC), cpu_percent=1, memory_percent=25
     )
-
-    daemon = AgentDaemon(settings=settings, client=mock_client)
+    daemon = AgentDaemon(settings=settings, client=mock_client, collector=collector)
     stop_event = asyncio.Event()
 
-    async def trigger_stop() -> None:
-        # Wait until send_metrics is called at least once
-        for _ in range(50):
-            if mock_client.send_metrics.await_count >= 1:
-                break
-            await asyncio.sleep(0.01)
+    def on_metrics(request: MetricBatchRequest) -> MetricBatchResponse:
         stop_event.set()
+        return MetricBatchResponse(
+            processed_count=len(request.samples), received_at=datetime.now(UTC)
+        )
 
-    asyncio.create_task(trigger_stop())
-    await daemon.run(stop_event=stop_event)
+    mock_client.send_metrics.side_effect = on_metrics
+    await asyncio.wait_for(daemon.run(stop_event=stop_event), timeout=3)
 
     assert mock_client.send_metrics.await_count >= 1
     call_args = mock_client.send_metrics.call_args[0][0]
@@ -234,8 +231,9 @@ async def test_collection_failure_and_send_retry_preserve_batch_order(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_daemon_drops_poisoned_4xx_batch_and_continues_delivery(tmp_path: Path) -> None:
-    """Permanent HTTP 422 batch errors must not deadlock subsequent metric batches."""
+@pytest.mark.parametrize("status", [422, 503])
+async def test_single_sample_delivery_catches_up_after_failure(tmp_path: Path, status: int) -> None:
+    """Discard rejected samples, but retry transient failures before the newest reading."""
     from sentinelx_agent.client import ControllerClientError
 
     identity = AgentIdentity(
@@ -276,13 +274,37 @@ async def test_daemon_drops_poisoned_4xx_batch_and_continues_delivery(tmp_path: 
     async def send(request: MetricBatchRequest) -> MetricBatchResponse:
         sent.append(request)
         if len(sent) == 1:
-            raise ControllerClientError(422, "Validation error in sample")
+            raise ControllerClientError(status, "Request failed")
+        if status == 503 and len(sent) == 2:
+            return MetricBatchResponse(processed_count=1, received_at=datetime.now(UTC))
         stop.set()
         return MetricBatchResponse(processed_count=1, received_at=datetime.now(UTC))
 
     client.send_metrics.side_effect = send
     daemon = AgentDaemon(settings, client=client, collector=collector)
     await asyncio.wait_for(daemon.run(stop), timeout=3)
-    assert len(sent) == 2
-    assert sent[0].samples[0].cpu_percent == 10.0
-    assert sent[1].samples[0].cpu_percent == 20.0
+    assert [batch.samples[0].cpu_percent for batch in sent] == (
+        [10, 10, 20] if status == 503 else [10, 20]
+    )
+    assert count == 2
+
+
+def test_interface_discovery_excludes_local_and_down_links() -> None:
+    import socket
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sentinelx_agent.daemon import collect_addresses
+
+    records = {
+        name: [SimpleNamespace(family=socket.AF_INET, address=ip)]
+        for name, ip in {
+            "ens33": "192.168.1.10", "lo": "127.0.0.1", "eth0": "10.1.0.1",
+            "tailscale0": "100.70.1.2", "docker0": "172.18.0.1",
+        }.items()
+    }
+    with (
+        patch("psutil.net_if_stats", return_value={"eth0": SimpleNamespace(isup=False)}),
+        patch("psutil.net_if_addrs", return_value=records),
+    ):
+        assert collect_addresses() == ["100.70.1.2", "192.168.1.10"]

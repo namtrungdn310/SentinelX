@@ -1,6 +1,8 @@
 """HTTP Reverse Proxy engine for SentinelX Load Balancer."""
 
+import ipaddress
 import logging
+import secrets
 from collections.abc import Mapping
 from typing import Any
 
@@ -8,6 +10,7 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from multidict import CIMultiDict
 
 from sentinelx_lb.balancer import LoadBalancer
+from sentinelx_lb.traffic import TrafficFeed
 
 logger = logging.getLogger("sentinelx_lb.proxy")
 
@@ -18,6 +21,7 @@ HOP_BY_HOP_HEADERS: frozenset[str] = frozenset({
     "proxy-authenticate",
     "proxy-authorization",
     "te",
+    "trailer",
     "trailers",
     "transfer-encoding",
     "upgrade",
@@ -25,19 +29,40 @@ HOP_BY_HOP_HEADERS: frozenset[str] = frozenset({
 })
 
 
-def filter_forward_headers(request: web.Request) -> dict[str, str]:
-    """Strip hop-by-hop headers and inject standard X-Forwarded-* headers."""
-    headers = {
-        key: val
-        for key, val in request.headers.items()
-        if key.lower() not in HOP_BY_HOP_HEADERS
-    }
+def filter_forward_headers(
+    request: web.Request, ingress_token: str | None = None,
+) -> CIMultiDict[str]:
+    """Rebuild forwarding metadata at the trust boundary, preserving repeated headers."""
+    headers: CIMultiDict[str] = CIMultiDict()
+    excluded = HOP_BY_HOP_HEADERS.union(
+        part.strip().lower()
+        for value in request.headers.getall("Connection", [])
+        for part in value.split(",")
+    )
+    for key, value in request.headers.items():
+        name = key.lower()
+        if name in excluded or name in {"forwarded", "x-real-ip", "x-sentinelx-ingress"}:
+            continue
+        if not name.startswith("x-forwarded-"):
+            headers.add(key, value)
 
     client_ip = request.remote or "unknown"
-    existing_xff = request.headers.get("X-Forwarded-For")
-    headers["X-Forwarded-For"] = f"{existing_xff}, {client_ip}" if existing_xff else client_ip
-    headers["X-Forwarded-Proto"] = request.headers.get("X-Forwarded-Proto") or request.scheme
-    headers["X-Forwarded-Host"] = request.headers.get("X-Forwarded-Host") or request.host
+    supplied = request.headers.getall("X-SentinelX-Ingress", [])
+    if ingress_token and len(supplied) == 1 and secrets.compare_digest(
+        supplied[0].encode(), ingress_token.encode()
+    ):
+        forwarded = request.headers.getall("X-Forwarded-For", [])
+        if len(forwarded) != 1:
+            raise web.HTTPBadRequest(text="Expected one ingress address")
+        try:
+            client_ip = str(ipaddress.ip_address(forwarded[0]))
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text="Invalid ingress address") from exc
+
+    headers["X-Forwarded-For"] = client_ip
+    headers["X-Real-IP"] = client_ip
+    headers["X-Forwarded-Proto"] = request.scheme
+    headers["X-Forwarded-Host"] = request.host
 
     return headers
 
@@ -59,13 +84,18 @@ class ReverseProxyHandler:
         balancer: LoadBalancer,
         session: ClientSession,
         client_timeout_seconds: float = 30.0,
+        ingress_token: str | None = None,
+        traffic: TrafficFeed | None = None,
     ) -> None:
         self.balancer = balancer
         self.session = session
         self.client_timeout_seconds = client_timeout_seconds
+        self.ingress_token = ingress_token
+        self.traffic = traffic
 
     async def handle_proxy(self, request: web.Request) -> web.StreamResponse:
         """Route client request to the selected upstream backend."""
+        fwd_headers = filter_forward_headers(request, self.ingress_token)
         backend = self.balancer.select_backend()
         if backend is None:
             return web.json_response(
@@ -78,12 +108,13 @@ class ReverseProxyHandler:
 
         # 1. Acquire in-flight slot
         backend.acquire()
+        if self.traffic is not None:
+            self.traffic.record(backend.url)
         status_code: int = 502
         is_error: bool = False
 
         try:
             target_url = f"{backend.url}{request.rel_url}"
-            fwd_headers = filter_forward_headers(request)
             is_chunked = "chunked" in request.headers.get("Transfer-Encoding", "").lower()
             body: Any = request.content if is_chunked else await request.read()
             timeout = ClientTimeout(total=self.client_timeout_seconds)

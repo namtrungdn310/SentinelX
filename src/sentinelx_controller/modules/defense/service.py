@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Any
 from fastapi import HTTPException, status
 
 from sentinelx_common.contracts.command_parameters import (
+    WORKLOAD_ACTIONS,
+    WORKLOAD_UNIT,
     is_protected_system_service,
     normalize_command,
 )
@@ -42,6 +44,31 @@ logger = logging.getLogger("sentinelx_controller.defense.service")
 
 
 RecoveryAckHandler = Callable[[DefenseActionResponse, str, str | None], Awaitable[None]]
+
+
+def _verified_workload(action: str, metadata: dict[str, Any]) -> bool:
+    def positive(key: str) -> bool:
+        value = metadata.get(key)
+        return type(value) is int and value > 0
+
+    if (
+        metadata.get("verified") is not True
+        or metadata.get("action") != action
+        or metadata.get("target") != WORKLOAD_UNIT
+        or not positive("previous_pid")
+        or not positive("pid")
+    ):
+        return False
+    changed = metadata["pid"] != metadata["previous_pid"]
+    if action == "RESTART_WORKLOAD":
+        return bool(changed)
+    return (
+        not changed
+        and positive("released_pages")
+        and positive("before_bytes")
+        and positive("after_bytes")
+        and bool(metadata["before_bytes"] > metadata["after_bytes"])
+    )
 
 
 class DefenseService:
@@ -96,6 +123,18 @@ class DefenseService:
             execution_metadata=model.execution_metadata or {},
         )
 
+    async def system_protections(self, project_id: uuid.UUID) -> dict[str, list[str]]:
+        """Return only address rules enforced independently of the project allowlist."""
+        if not self._projects:
+            raise HTTPException(503, "Project information unavailable")
+        project = await self._projects.get_project(str(project_id))
+        lb = extract_unicast_ip_cidr(project.load_balancer.lb_url)
+        return {
+            "infrastructure": list(self._safety.protected_cidrs),
+            "controller": [self._controller_ip] if self._controller_ip else [],
+            "lb": list(dict.fromkeys(c for c in (lb, self._default_lb_cidr) if c)),
+        }
+
     async def _validate_target(
         self,
         node_id: uuid.UUID,
@@ -127,7 +166,7 @@ class DefenseService:
             if self._nodes is not None:
                 node = await self._nodes.get_node(str(node_id))
                 try:
-                    if ip == ipaddress.ip_address(node.ip_address):
+                    if any(ip == ipaddress.ip_address(addr) for addr in node.host_addresses()):
                         raise HTTPException(422, "Cannot block the node's own address")
                 except ValueError:
                     pass
@@ -281,7 +320,12 @@ class DefenseService:
             command_payload=parameters,
             status=DefenseActionStatus.PENDING.value,
             created_at=now,
-            expires_at=now + timedelta(seconds=self._safety.command_ttl_seconds),
+            expires_at=now
+            + timedelta(
+                seconds=min(20, self._safety.command_ttl_seconds)
+                if action_type in WORKLOAD_ACTIONS
+                else self._safety.command_ttl_seconds
+            ),
         )
         saved = await self._repo.create_action(action)
         resp = self._to_response(saved)
@@ -314,8 +358,11 @@ class DefenseService:
                     detail="Invalid incident UUID format",
                 ) from err
 
+        if request.action_type.value in WORKLOAD_ACTIONS:
+            raise HTTPException(422, "Workload recovery requires a detector decision")
         if request.action_type.value == "UNBLOCK_IP_NFTABLES":
             raise HTTPException(422, "Use the recovery endpoint to unblock an owned action")
+        await self._repo.lock_node(node_uuid)
         if inc_uuid is not None and self._incidents is not None:
             await self._incidents.validate_action_context(inc_uuid, node_uuid)
         target, parameters = await self._validate_target(
@@ -324,7 +371,6 @@ class DefenseService:
             request.target_ip,
             request.command_payload,
         )
-        await self._repo.lock_node(node_uuid)
         if await self._repo.has_active_action(node_uuid, request.action_type.value, target):
             raise HTTPException(409, "An active action already owns this target")
         now = datetime.now(UTC)
@@ -390,12 +436,21 @@ class DefenseService:
         )
         return response
 
+    async def remove_firewall_history(self, project_id: uuid.UUID, ids: set[uuid.UUID]) -> None:
+        if self._nodes is None:
+            raise HTTPException(503, "Không xác định được máy chủ của dự án.")
+        nodes = await self._nodes.list_nodes(project_id_str=str(project_id))
+        count = await self._repo.remove_firewall_history([uuid.UUID(n.node_id) for n in nodes], ids)
+        if count != len(ids):
+            raise HTTPException(409, "Lịch sử tường lửa đã thay đổi. Hãy kiểm tra và chọn lại.")
+
     async def list_actions(
         self,
         node_id_str: str | None = None,
         project_id_str: str | None = None,
         incident_id_str: str | None = None,
         status_filter: str | None = None,
+        firewall_history: bool = False,
         limit: int = 50,
         offset: int = 0,
     ) -> DefenseActionListResponse:
@@ -411,13 +466,15 @@ class DefenseService:
                 ) from err
 
         project_node_uuids: list[uuid.UUID] | None = None
-        if node_uuid is None and project_id_str:
+        if project_id_str:
             if self._nodes is None:
                 project_node_uuids = []
             else:
                 project_nodes = await self._nodes.list_nodes(project_id_str=project_id_str)
                 project_node_uuids = [uuid.UUID(n.node_id) for n in project_nodes]
 
+        if node_uuid and project_node_uuids is not None and node_uuid not in project_node_uuids:
+            return DefenseActionListResponse(total=0, items=[])
         inc_uuid: uuid.UUID | None = None
         if incident_id_str:
             try:
@@ -433,6 +490,7 @@ class DefenseService:
             node_ids=project_node_uuids,
             incident_id=inc_uuid,
             status=status_filter,
+            firewall_history=firewall_history,
             limit=limit,
             offset=offset,
         )
@@ -560,9 +618,14 @@ class DefenseService:
                 raise HTTPException(409, "Command was executed after expiry")
             expected_executors = (
                 {"service_recovery"}
-                if action.action_type in {"RESTART_SERVICE", "CLEAR_OS_CACHE", "ADAPTIVE"}
+                if action.action_type in WORKLOAD_ACTIONS
+                or action.action_type in {"RESTART_SERVICE", "CLEAR_OS_CACHE", "ADAPTIVE"}
                 else {"nftables"}
             )
+            if action.action_type in WORKLOAD_ACTIONS and not _verified_workload(
+                action.action_type, request.execution_metadata
+            ):
+                raise HTTPException(422, "Missing verified recovery outcome")
             if request.execution_metadata.get("executor") not in expected_executors:
                 raise HTTPException(422, "APPLIED requires a real executor outcome")
             if request.execution_metadata.get("simulated") or request.execution_metadata.get(
@@ -600,6 +663,10 @@ class DefenseService:
                     if ttl_min > 0
                     else f"nftables: DROP {action.target_ip}"
                 )
+            elif action.action_type == "RESTART_WORKLOAD":
+                action_note = "Đã khởi động lại dịch vụ và kiểm tra phản hồi"
+            elif action.action_type == "CLEAR_APP_CACHE":
+                action_note = "Đã giải phóng bộ nhớ đệm danh mục sản phẩm"
             elif action.action_type == "RESTART_SERVICE":
                 svc = (
                     action.command_payload.get("service_name")

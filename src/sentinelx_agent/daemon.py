@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import socket
 import time
 from datetime import UTC, datetime
 
@@ -19,10 +20,36 @@ from sentinelx_common.contracts.agents import (
     AgentEnrollRequest,
     AgentRuntimeStatus,
     HeartbeatRequest,
+    RunningCadence,
+    interface_ip,
 )
 from sentinelx_common.contracts.telemetry import MetricBatchRequest
 
 logger = logging.getLogger("sentinelx_agent.daemon")
+
+
+def collect_addresses() -> list[str] | None:
+    """Prefer Tailscale for display. The operator chooses the LB endpoint separately."""
+    try:
+        stats = psutil.net_if_stats()
+        interfaces = psutil.net_if_addrs()
+    except (OSError, psutil.Error):
+        return None
+    found: dict[str, tuple[bool, bool, str]] = {}
+    for name, records in interfaces.items():
+        if name in stats and not stats[name].isup:
+            continue
+        if name.startswith(("veth", "docker", "br-", "virbr")):
+            continue
+        for item in records:
+            if item.family not in (socket.AF_INET, socket.AF_INET6):
+                continue
+            try:
+                ip = interface_ip(item.address)
+            except ValueError:
+                continue
+            found[ip] = (":" in ip, not name.startswith("tailscale"), ip)
+    return sorted(found, key=found.__getitem__)[:32]
 
 
 class AgentDaemon:
@@ -138,6 +165,7 @@ class AgentDaemon:
             agent_version=self.settings.agent_version,
             hostname=self.settings.hostname,
             os_info=self.settings.os_info,
+            addresses=collect_addresses(),
             hardware_info=self._hardware_info,
         )
 
@@ -238,7 +266,13 @@ class AgentDaemon:
                 command_protocol_version=2,
                 executor_mode=self.settings.defense_executor_type,
                 supported_actions=self._command_processor.supported_actions,
+                addresses=await asyncio.to_thread(collect_addresses),
                 hardware_info=self._hardware_info,
+                running_cadence=RunningCadence(
+                    telemetry=self._runtime_telemetry_interval,
+                    window=self._runtime_network_window_seconds,
+                    step=self._runtime_network_step_seconds,
+                ),
                 runtime_status=self._runtime_status.model_copy(
                     update={
                         "executor": self._command_processor.runtime_state,
@@ -332,7 +366,10 @@ class AgentDaemon:
             should_flush = self._batcher.is_ready(self.settings.telemetry_batch_size) or (
                 len(self._batcher) > 0 and (now_mono - last_flush_monotonic) >= 15.0
             )
-            if should_flush:
+            # A one-sample stream must catch up after a failed send. Otherwise
+            # every retry leaves the dashboard another interval behind forever.
+            while should_flush and not self._stop_event.is_set():
+                should_flush = False
                 samples_to_send = self._batcher.drain(self.settings.telemetry_batch_size)
                 batch_req = MetricBatchRequest(
                     node_id=self._identity.node_id,
@@ -344,6 +381,9 @@ class AgentDaemon:
                 try:
                     resp = await self._client.send_metrics(batch_req)
                     self._telemetry_sequence += 1
+                    should_flush = (
+                        self.settings.telemetry_batch_size == 1 and len(self._batcher) > 0
+                    )
                     last_flush_monotonic = time.monotonic()
                     current_delay = self.settings.retry_initial_delay_seconds
                     logger.debug(

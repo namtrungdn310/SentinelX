@@ -1,10 +1,9 @@
+export const CPU_WARNING = 80;
+export const RAM_WARNING = 85;
 import type {
   DefenseAction,
-  DefensePolicy,
   DetectionSeverity,
   IPWhitelist,
-  Incident,
-  IncidentDefenseStatus,
   Node,
 } from "./types";
 
@@ -19,17 +18,31 @@ export function severityLabel(severity: string, fallback = severity): string {
     ? SEVERITY_LABELS[severity as DetectionSeverity]
     : fallback;
 }
+export function nodeLabel(node: Pick<Node, "hostname" | "display_name">): string {
+  return node.display_name || (/^pending-[a-f0-9]{8}$/.test(node.hostname) ? "Chờ Agent kết nối" : node.hostname);
+}
+
+export function nodeAddresses(node: Node): string[] {
+  const ips = node.agent_capabilities?.addresses;
+  if (!Array.isArray(ips)) return node.ip_address ? [node.ip_address] : [];
+  return [...new Set(ips.filter((ip): ip is string => typeof ip === "string" && !!ip))];
+}
+
 export type Health = "ok" | "warn" | "crit" | "unenrolled" | "unknown";
 export const validMetric = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0;
 export const formatPercent = (value: unknown): string =>
-  validMetric(value) ? `${value.toFixed(1)}%` : "—";
+  validMetric(value) ? `${value.toFixed(value > 0 && value < 1 ? 2 : 1)}%` : "—";
+export function hasLiveResources(node: Node): boolean {
+  return node.status === "online" &&
+    [node.latestCpu, node.latestMemory, node.latestDisk].some(validMetric);
+}
 export function nodeHealth(node: Node): Health {
   if (node.status === "unenrolled") return "unenrolled";
   if (node.status === "offline") return "crit";
   if (
-    (validMetric(node.latestCpu) && node.latestCpu > 75) ||
-    (validMetric(node.latestMemory) && node.latestMemory > 85)
+    (validMetric(node.latestCpu) && node.latestCpu >= CPU_WARNING) ||
+    (validMetric(node.latestMemory) && node.latestMemory >= RAM_WARNING)
   )
     return "warn";
   return validMetric(node.latestCpu) && validMetric(node.latestMemory) ? "ok" : "unknown";
@@ -49,7 +62,7 @@ export function nodeHealthLabel(node: Node): string {
 export function formatBytes(bytes: number): string {
   if (!validMetric(bytes)) return "—";
   if (bytes <= 0) return "0 B";
-  const index = Math.min(3, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const index = Math.max(0, Math.min(3, Math.floor(Math.log(bytes) / Math.log(1024))));
   return `${(bytes / 1024 ** index).toFixed(1)} ${["B", "KB", "MB", "GB"][index]}`;
 }
 
@@ -110,7 +123,8 @@ export function formatMemoryUsage(percent?: number, totalBytes?: number): string
 export function formatCpuUsage(percent?: number, cores?: number): string {
   if (!validMetric(percent)) return "—";
   if (!validMetric(cores) || cores <= 0) return formatPercent(percent);
-  const usedCores = ((percent / 100) * cores).toFixed(1);
+  const used = (percent / 100) * cores;
+  const usedCores = used > 0 && used < 0.001 ? "<0.001" : used.toFixed(used > 0 && used < 0.1 ? 3 : 1);
   return `${usedCores} / ${cores} vCPU`;
 }
 
@@ -184,174 +198,6 @@ export function formatRelativeTime(dateString: string): string {
   if (diffHour < 24) return `${diffHour} giờ trước`;
   const diffDay = Math.floor(diffHour / 24);
   return `${diffDay} ngày trước`;
-}
-
-export type IncidentHandlingMode = "auto" | "manual";
-
-interface IncidentHandlingInfo {
-  mode: IncidentHandlingMode;
-  detectorType: string | null;
-  label: string;
-  reason: string;
-}
-
-const POLICY_ACTION_SHORT_LABELS: Record<string, string> = {
-  BLOCK_IP_NFTABLES: "Khóa IP tường lửa",
-  ADAPTIVE: "Tự động tối ưu",
-  RESTART_SERVICE: "Khởi động lại dịch vụ",
-  CLEAR_OS_CACHE: "Giải phóng bộ nhớ đệm",
-  RATE_LIMIT: "Giới hạn tốc độ",
-};
-
-function inferIncidentDetector(
-  incident: Pick<Incident, "title" | "summary">,
-  explicitDetector?: string | null,
-): string | null {
-  if (explicitDetector) return explicitDetector;
-  const title = incident.title.toLowerCase();
-  const summary = (incident.summary || "").toLowerCase();
-  if (title.includes("syn") || summary.includes("syn:")) return "syn_flood_detector";
-  if (title.includes("quét cổng") || title.includes("port scan")) return "port_scan_detector";
-  if (title.includes("udp") || title.includes("lưu lượng") || title.includes("traffic")) {
-    return "traffic_spike_detector";
-  }
-  if (title.includes("cpu") || summary.startsWith("cpu:")) return "cpu_threshold_detector";
-  if (title.includes("ram") || title.includes("memory") || summary.startsWith("ram:")) {
-    return "memory_exhaustion_detector";
-  }
-  if (title.includes("đĩa") || title.includes("disk") || summary.includes("ổ đĩa")) {
-    return "disk_saturation_detector";
-  }
-  return null;
-}
-
-export function classifyIncidentHandling(
-  incident: Pick<Incident, "status" | "title" | "summary" | "attacker_ip">,
-  policies: DefensePolicy[],
-  explicitDetector?: string | null,
-): IncidentHandlingInfo {
-  const detectorType = inferIncidentDetector(incident, explicitDetector);
-
-  const lowerSummary = (incident.summary || "").toLowerCase();
-  if (incident.status === "MITIGATING" || lowerSummary.includes("nftables:")) {
-    if (lowerSummary.includes("os-cache:")) {
-      return {
-        mode: "auto",
-        detectorType,
-        label: "Tự động · Giải phóng bộ nhớ đệm",
-        reason: "Đã kích hoạt giải phóng bộ nhớ đệm hệ điều hành",
-      };
-    }
-    if (
-      lowerSummary.includes("service:") ||
-      detectorType === "cpu_threshold_detector" ||
-      detectorType === "memory_exhaustion_detector"
-    ) {
-      return {
-        mode: "auto",
-        detectorType,
-        label: "Tự động · Khởi động lại dịch vụ",
-        reason: "Đã kích hoạt lệnh khởi động lại dịch vụ gây quá tải",
-      };
-    }
-    return {
-      mode: "auto",
-      detectorType,
-      label: "Tự động · nftables",
-      reason: "Đã kích hoạt lệnh chặn tự động qua tường lửa nftables",
-    };
-  }
-
-  const matching = detectorType
-    ? policies.filter((p) => p.event_type === detectorType)
-    : [];
-  const activePolicy = matching.find((p) => p.is_active);
-
-  if (!activePolicy) {
-    return {
-      mode: "manual",
-      detectorType,
-      label: "Chỉ báo cáo",
-      reason:
-        matching.length > 0
-          ? "Chính sách tự động đang tắt — cần xử lý thủ công"
-          : "Chưa có chính sách tự động — cần xử lý thủ công",
-    };
-  }
-
-  if (activePolicy.action_type === "ALERT_ONLY" || !activePolicy.is_auto_execute) {
-    return {
-      mode: "manual",
-      detectorType,
-      label: "Chỉ báo cáo",
-      reason:
-        activePolicy.action_type === "ALERT_ONLY"
-          ? "Chính sách chỉ ghi nhận cảnh báo — cần xử lý thủ công"
-          : "Chính sách tắt tự động thực thi — cần xử lý thủ công",
-    };
-  }
-
-  if (activePolicy.action_type === "BLOCK_IP_NFTABLES" && !incident.attacker_ip) {
-    return {
-      mode: "manual",
-      detectorType,
-      label: "Chỉ báo cáo",
-      reason: "Thiếu IP nguồn tấn công để chặn tự động — cần xử lý thủ công",
-    };
-  }
-
-  const actionLabel =
-    POLICY_ACTION_SHORT_LABELS[activePolicy.action_type] ?? activePolicy.action_type;
-  return {
-    mode: "auto",
-    detectorType,
-    label: `Tự động · ${actionLabel}`,
-    reason: `Chính sách "${activePolicy.name}" tự động thực thi`,
-  };
-}
-
-export function isDeliveryFailureMessage(errorMessage?: string | null): boolean {
-  if (!errorMessage) return false;
-  const lower = errorMessage.toLowerCase();
-  return (
-    lower.includes("advertise support") ||
-    lower.includes("expired") ||
-    lower.includes("delivery attempts exhausted")
-  );
-}
-
-export function resolveIncidentDefenseFailure(
-  incident: Pick<Incident, "id" | "status" | "summary" | "defense_status">,
-  defenseActions?: DefenseAction[],
-): IncidentDefenseStatus | null {
-  if (incident.status !== "DETECTED") return null;
-  if (
-    incident.defense_status === "DELIVERY_FAILED" ||
-    incident.defense_status === "EXECUTION_FAILED"
-  ) {
-    return incident.defense_status;
-  }
-  const summary = incident.summary || "";
-  if (summary.includes("lỗi tải lệnh:")) return "DELIVERY_FAILED";
-  if (summary.includes("lỗi kích hoạt:")) return "EXECUTION_FAILED";
-  if (defenseActions && defenseActions.length > 0) {
-    const related = defenseActions
-      .filter((a) => a.incident_id === incident.id && a.action_type !== "UNBLOCK_IP_NFTABLES")
-      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-    const latest = related[0];
-    if (latest) {
-      if (
-        latest.status === "EXPIRED" ||
-        (latest.status === "FAILED" && isDeliveryFailureMessage(latest.error_message))
-      ) {
-        return "DELIVERY_FAILED";
-      }
-      if (latest.status === "FAILED") {
-        return "EXECUTION_FAILED";
-      }
-    }
-  }
-  return null;
 }
 
 interface ParsedIp {
@@ -543,13 +389,14 @@ export function validateManualBlockIp(
     }
   }
 
-  if (node?.ip_address) {
-    const nodeParsed = parseIp(node.ip_address);
+  for (const address of node ? [...nodeAddresses(node), node.ip_address, node.lb_backend_ip] : []) {
+    if (!address) continue;
+    const nodeParsed = parseIp(address);
     if (nodeParsed && sameParsedIp(parsed, nodeParsed)) {
       return {
         status: "invalid",
         valid: false,
-        message: `Từ chối: Trùng địa chỉ IP của chính máy chủ đang chọn (${node.ip_address}).`,
+        message: `Từ chối: Trùng địa chỉ IP của chính máy chủ đang chọn (${address}).`,
       };
     }
   }
@@ -586,7 +433,7 @@ export function validateManualBlockIp(
     status: "valid",
     valid: true,
     message: node
-      ? `IP hợp lệ — sẵn sàng chặn trên ${node.hostname}.`
+      ? `IP hợp lệ — sẵn sàng chặn trên ${nodeLabel(node)}.`
       : "IP hợp lệ — sẵn sàng chặn.",
   };
 }
@@ -682,7 +529,7 @@ export function formatPolicyDuration(seconds: number): string {
   if (mins >= 60) {
     const hours = Math.floor(mins / 60);
     const remMins = mins % 60;
-    return remMins > 0 ? `${hours} giờ ${remMins} phút` : `${hours} giờ`;
+    return [`${hours} giờ`, remMins && `${remMins} phút`, secs && `${secs} giây`].filter(Boolean).join(" ");
   }
   if (mins > 0) {
     return secs > 0 ? `${mins} phút ${secs} giây` : `${mins} phút`;

@@ -126,7 +126,7 @@ class DetectionEngine:
                 if event is not None:
                     self._last_anomaly_at = sample.observed_at
                 if event is not None and self._should_emit_alert(node_id, event):
-                    self._last_alerts[(node_id, event.detector_name)] = (
+                    self._last_alerts[(node_id, event.resource_key)] = (
                         event.detected_at,
                         event.severity,
                     )
@@ -279,7 +279,7 @@ class DetectionEngine:
         return events, updated
 
     def _should_emit_alert(self, node_id: uuid.UUID, event: DetectionEventContract) -> bool:
-        previous = self._last_alerts.get((node_id, event.detector_name))
+        previous = self._last_alerts.get((node_id, event.resource_key))
         if previous is None:
             return True
         last_time, severity = previous

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -25,7 +27,9 @@ logger = logging.getLogger("sentinelx_controller.projects.lb")
 
 
 def _backend_url(node: NodeResponse) -> str:
-    ip = node.ip_address.strip()
+    ip = node.lb_backend_ip or node.ip_address
+    if not ip:
+        raise ValueError("Missing LB destination")
     host = f"[{ip}]" if ":" in ip and not ip.startswith("[") else ip
     return f"http://{host}:{node.lb_backend_port}"
 
@@ -315,6 +319,14 @@ class ProjectLBCoordinator:
                 backends=fallback,
             )
 
+    async def traffic_stream(self, project_id: str) -> AsyncIterator[str]:
+        """Resolve ownership and destinations before the DB dependency closes."""
+        project = await self._projects.get_project(project_id)
+        if not project.load_balancer.enabled or not project.lb_endpoint:
+            raise HTTPException(409, "Load Balancer is not active")
+        _, nodes, _ = await self._build_desired_payload(project_id, project.load_balancer)
+        return _relay_traffic(project.lb_endpoint, project_id, self._headers(), nodes)
+
     async def get_status(self, project_id: str) -> ProjectLBStatusResponse:
         """Read runtime/desired state without changing the LB."""
         return await self._status(project_id, synchronize=False)
@@ -349,12 +361,40 @@ class ProjectLBCoordinator:
                     409, "Synchronize a reachable LB before draining, or explicitly force"
                 )
             target = next((item for item in status.backends if item.node_id == node_id), None)
-            if (
-                target
-                and target.is_healthy
-                and target.admin_enabled
-                and status.routable_backends <= 1
-            ):
+            if target is None:
+                raise HTTPException(409, "Backend missing from the active LB pool")
+            if target.is_healthy and target.admin_enabled and status.routable_backends <= 1:
                 raise HTTPException(409, "Cannot drain the last healthy backend without force")
         await self._nodes.set_lb_admin_enabled(node_id, request.enabled)
+        if node.lb_admin_enabled != request.enabled:
+            action = "cho phép nhận tải trở lại" if request.enabled else "tạm rút máy chủ"
+            self._projects.log_change(project_id, f"Đã lưu cấu hình LB · {action}", node_id)
         return await self.sync_project_lb(project_id)
+
+
+async def _relay_traffic(
+    endpoint: str, project_id: str, headers: dict[str, str], nodes: dict[str, str]
+) -> AsyncGenerator[str, None]:
+    """Relay only project-local node IDs and counts. No credentials or request data."""
+    timeout = aiohttp.ClientTimeout(total=None, connect=3, sock_read=12)
+    try:
+        async with (
+            aiohttp.ClientSession(timeout=timeout) as client,
+            client.get(
+                endpoint + "/lb/admin/traffic",
+                params={"project_id": project_id},
+                headers=headers,
+                allow_redirects=False,
+            ) as response,
+        ):
+            if response.status != 200 or response.content_type != "application/x-ndjson":
+                return
+            async for line in response.content:
+                routes = [
+                    (nodes[url], count)
+                    for url, count in json.loads(line)
+                    if url in nodes and type(count) is int and count > 0
+                ]
+                yield f"data: {json.dumps(routes)}\n\n"
+    except (aiohttp.ClientError, TimeoutError, OSError, ValueError, TypeError):
+        logger.info("LB traffic stream interrupted for project %s", project_id)

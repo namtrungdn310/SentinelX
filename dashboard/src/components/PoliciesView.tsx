@@ -1,548 +1,149 @@
-import { useState, useEffect, useMemo, useCallback, useRef } from "react";
-import {
-  AlertTriangle,
-  CheckCircle2,
-  Clock,
-  Edit3,
-  Plus,
-  RefreshCw,
-  Search,
-  ShieldCheck,
-  Sliders,
-  Trash2,
-} from "lucide-react";
-import type { Project, DefensePolicy, IPWhitelist } from "../types";
-import type { SecurityToastPayload } from "./SecurityToast";
-import {
-  fetchPolicies,
-  seedDefaultPolicies,
-  updatePolicy,
-  fetchWhitelist,
-  deleteWhitelist,
-} from "../api";
-import { formatPolicyDuration, formatRelativeTime } from "../presentation";
+import { useEffect, useState } from "react";
+import { Pencil } from "lucide-react";
+import { fetchPolicies, fetchWhitelist, fetchProtections, updatePolicy, deleteWhitelist } from "../api";
+import { formatPolicyDuration } from "../presentation";
+import { localAddresses, systemAddresses } from "../protectedAddresses";
+import { automaticEnabled, automaticRule, condition, networkRule, toggleAutomatic } from "../policyRules";
+import type { DefensePolicy, IPWhitelist, Node, Project } from "../types";
 import { AddWhitelistModal } from "./AddWhitelistModal";
 import { EditPolicyModal } from "./EditPolicyModal";
+import type { SecurityToastPayload } from "./SecurityToast";
+import { Records } from "./Operations";
 
-type TabType = "whitelist" | "policies";
+type Tab = "policies" | "whitelist";
+
+function AddressRole({ role }: { role: string }) {
+  const [name, ...detail] = role.split(" · ");
+  return <><strong>{name}</strong>{detail.length > 0 && <small>{detail.join(" · ")}</small>}</>;
+}
 
 interface Props {
+  policyRevision?: number;
   selectedProjectId: string | null;
   projects: Project[];
-  initialTab?: TabType;
+  nodes?: Node[];
+  initialTab?: Tab;
   onNotify?: (toast: SecurityToastPayload) => void;
   initialPolicies?: DefensePolicy[];
   initialWhitelist?: IPWhitelist[];
 }
 
-export function PoliciesView({
-  selectedProjectId,
-  projects,
-  initialTab = "whitelist",
-  onNotify,
-  initialPolicies = [],
-  initialWhitelist = [],
-}: Props) {
-  const [activeTab, setActiveTab] = useState<TabType>(initialTab);
-  const effectiveProjectId = selectedProjectId || projects[0]?.id || "";
+export function PoliciesView({ selectedProjectId, policyRevision, projects, nodes=[], initialTab="policies",
+  initialPolicies, initialWhitelist, onNotify }: Props) {
+  const project = selectedProjectId || projects[0]?.id;
+  const [tab,setTab] = useState(initialTab);
+  const [policies,setPolicies] = useState(initialPolicies);
+  const [safe,setSafe] = useState(initialWhitelist);
+  const [system,setSystem] = useState<Record<string,string[]>>({});
+  const [editing,edit] = useState<DefensePolicy|null>(null);
+  const [adding,add] = useState(false);
+  const [busy,setBusy] = useState(false);
+  const [revision,reload] = useState(0);
+  const [error,setError] = useState("");
+  const [query,setQuery] = useState("");
+  useEffect(()=>{
+    if (!project || busy) return;
+    let cancelled=false;
+    void Promise.all([fetchPolicies(project),fetchWhitelist(project),fetchProtections(project)]).then(([rules,list,protectedIPs])=>{
+      if (cancelled) return;
+      setPolicies(rules); setSafe(list); setSystem(protectedIPs); setError("");
+    }).catch(()=>{if (!cancelled) setError("Không đồng bộ được chính sách và danh sách an toàn.");});
+    return ()=>{cancelled=true;};
+  },[policyRevision,project,revision,busy]);
 
-  // Whitelist State
-  const [whitelist, setWhitelist] = useState<IPWhitelist[]>(initialWhitelist);
-  const [isWhitelistModalOpen, setIsWhitelistModalOpen] = useState(false);
-  const [whitelistSearch, setWhitelistSearch] = useState("");
-  const [isWhitelistLoading, setIsWhitelistLoading] = useState(false);
-  const [deletingWhitelistId, setDeletingWhitelistId] = useState<string | null>(null);
-
-  // Policies State
-  const [policies, setPolicies] = useState<DefensePolicy[]>(initialPolicies);
-  const [isPoliciesLoading, setIsPoliciesLoading] = useState(false);
-  const [togglingPolicyId, setTogglingPolicyId] = useState<string | null>(null);
-  const [editingPolicy, setEditingPolicy] = useState<DefensePolicy | null>(null);
-  const seedingProjectRef = useRef<Map<string, Promise<DefensePolicy[]>>>(new Map());
-
-  // Common UI State
-  const [error, setError] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
-  const toastSeqRef = useRef(0);
-  const nextToastId = (prefix: string) => {
-    toastSeqRef.current += 1;
-    return `${prefix}-${toastSeqRef.current}`;
-  };
-
-  // Load Whitelist
-  const loadWhitelist = useCallback(async () => {
-    if (!effectiveProjectId) {
-      setWhitelist([]);
-      return;
-    }
-    setIsWhitelistLoading(true);
-    setError(null);
-    try {
-      const data = await fetchWhitelist(effectiveProjectId);
-      setWhitelist(data);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Lỗi tải danh sách IP an toàn");
-    } finally {
-      setIsWhitelistLoading(false);
-    }
-  }, [effectiveProjectId]);
-
-  // Load & ensure canonical system policies exist for the project via Controller
-  const loadPolicies = useCallback(async () => {
-    setIsPoliciesLoading(true);
-    setError(null);
-    try {
-      if (!effectiveProjectId) {
-        setPolicies([]);
-        return;
-      }
-
-      const existingPromise = seedingProjectRef.current.get(effectiveProjectId);
-      if (existingPromise) {
-        setPolicies(await existingPromise);
-        return;
-      }
-
-      const task = (async (): Promise<DefensePolicy[]> => {
-        const loaded = await fetchPolicies(effectiveProjectId);
-        if (loaded.length > 0) {
-          return loaded;
-        }
-        return seedDefaultPolicies(effectiveProjectId);
-      })();
-
-      seedingProjectRef.current.set(effectiveProjectId, task);
-      try {
-        const result = await task;
-        const sorted = [...result].sort(
-          (a, b) => (a.priority ?? 100) - (b.priority ?? 100),
-        );
-        setPolicies(sorted);
-      } finally {
-        seedingProjectRef.current.delete(effectiveProjectId);
-      }
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Lỗi tải danh mục chính sách");
-    } finally {
-      setIsPoliciesLoading(false);
-    }
-  }, [effectiveProjectId]);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void loadWhitelist();
-      void loadPolicies();
-    }, 0);
-    return () => window.clearTimeout(timer);
-  }, [loadWhitelist, loadPolicies]);
-
-  // Handle Delete Whitelist
-  const handleDeleteWhitelist = async (item: IPWhitelist) => {
-    if (!window.confirm(`Bạn có chắc muốn xóa IP an toàn ${item.cidr}?`)) {
-      return;
-    }
-    setDeletingWhitelistId(item.id);
-    setFeedback(null);
-    try {
-      await deleteWhitelist(item.id);
-      setWhitelist((prev) => prev.filter((w) => w.id !== item.id));
-      const msg = `Đã xóa IP ${item.cidr} khỏi danh sách an toàn.`;
-      setFeedback({ type: "success", text: msg });
-      onNotify?.({
-        id: nextToastId("wl-del"),
-        type: "defense",
-        title: "Đã cập nhật IP Whitelist",
-        message: msg,
-      });
-    } catch (err: unknown) {
-      setFeedback({
-        type: "error",
-        text: err instanceof Error ? err.message : "Không thể xóa IP",
-      });
-    } finally {
-      setDeletingWhitelistId(null);
-    }
-  };
-
-  const handleWhitelistCreated = (newItem: IPWhitelist) => {
-    setWhitelist((prev) => [newItem, ...prev]);
-    const msg = `Đã thêm IP ${newItem.cidr} vào danh sách an toàn!`;
-    setFeedback({ type: "success", text: msg });
-    onNotify?.({
-      id: nextToastId("wl-add"),
-      type: "defense",
-      title: "Đã thêm IP vào Whitelist",
-      message: msg,
-    });
-  };
-
-  // Handle Policy Toggles
-  const handleToggleActive = async (policy: DefensePolicy) => {
-    setTogglingPolicyId(policy.id);
-    const nextVal = !policy.is_active;
-    try {
-      const updated = await updatePolicy(policy.id, { is_active: nextVal });
-      setPolicies((prev) => prev.map((p) => (p.id === policy.id ? updated : p)));
-      const msg = `Đã ${nextVal ? "bật" : "tắt"} chính sách "${policy.name}".`;
-      setFeedback({ type: "success", text: msg });
-      onNotify?.({
-        id: nextToastId("pol-toggle"),
-        type: "settings",
-        title: "Đã cập nhật chính sách",
-        message: msg,
-      });
-    } catch (err: unknown) {
-      setFeedback({
-        type: "error",
-        text: err instanceof Error ? err.message : "Lỗi cập nhật chính sách",
-      });
-    } finally {
-      setTogglingPolicyId(null);
-    }
-  };
-
-  const handlePolicyUpdated = (updated: DefensePolicy) => {
-    setPolicies((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-    const msg = `Đã cập nhật chính sách "${updated.name}" thành công!`;
-    setFeedback({ type: "success", text: msg });
-    onNotify?.({
-      id: nextToastId("pol-edit"),
-      type: "settings",
-      title: "Đã lưu chính sách bảo vệ",
-      message: msg,
-    });
-  };
-
-  const getProjectName = (projId: string) => {
-    const proj = projects.find((p) => p.id === projId);
-    return proj ? proj.name : projId;
-  };
-
-  const filteredWhitelist = useMemo(() => {
-    return whitelist.filter((item) => {
-      if (!whitelistSearch.trim()) return true;
-      const q = whitelistSearch.toLowerCase();
-      const matchCidr = item.cidr.toLowerCase().includes(q);
-      const matchDesc = item.description?.toLowerCase().includes(q) ?? false;
-      return matchCidr || matchDesc;
-    });
-  }, [whitelist, whitelistSearch]);
-
-  return (
-    <div className="policies-view">
-      {/* Feedback banner */}
-      {feedback && (
-        <div
-          className={`feedback-banner ${feedback.type === "success" ? "feedback-success" : "feedback-error"}`}
-          role="alert"
-        >
-          {feedback.type === "success" ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
-          <span>{feedback.text}</span>
-          <button
-            type="button"
-            className="icon-button"
-            aria-label="Đóng thông báo"
-            onClick={() => setFeedback(null)}
-          >
-            ×
-          </button>
-        </div>
-      )}
-
-      {error && (
-        <div className="connection-error" role="alert">
-          <span>{error}</span>
-          <button
-            type="button"
-            className="text-button"
-            onClick={() => {
-              void loadWhitelist();
-              void loadPolicies();
-            }}
-            disabled={isWhitelistLoading || isPoliciesLoading}
-          >
-            Thử lại
-          </button>
-        </div>
-      )}
-
-      {/* Sub-tab Navigation (Consistent Segmented Control) */}
-      <div className="policies-segmented-bar" role="tablist" aria-label="Phân nhóm cấu hình">
-        <button
-          type="button"
-          className={`segmented-tab ${activeTab === "whitelist" ? "active" : ""}`}
-          onClick={() => setActiveTab("whitelist")}
-          role="tab"
-          aria-selected={activeTab === "whitelist"}
-        >
-          <ShieldCheck size={15} />
-          <span>Danh sách an toàn</span>
-          <span className="count-pill">{whitelist.length}</span>
-        </button>
-
-        <button
-          type="button"
-          className={`segmented-tab ${activeTab === "policies" ? "active" : ""}`}
-          onClick={() => setActiveTab("policies")}
-          role="tab"
-          aria-selected={activeTab === "policies"}
-        >
-          <Sliders size={15} />
-          <span>Chính sách bảo vệ tự động</span>
-          <span className="count-pill">{policies.length}</span>
-        </button>
-      </div>
-
-      {/* TAB 1: IP Whitelist */}
-      {activeTab === "whitelist" && (
-        <section className="panel whitelist-panel" aria-label="Danh sách IP an toàn">
-          <div className="table-toolbar">
-            <div className="search-box">
-              <Search size={16} aria-hidden="true" />
-              <input
-                type="search"
-                placeholder="Tìm theo CIDR hoặc mô tả..."
-                value={whitelistSearch}
-                onChange={(e) => setWhitelistSearch(e.target.value)}
-                aria-label="Tìm kiếm CIDR"
-              />
-            </div>
-
-            <div className="toolbar-actions">
-              <button
-                type="button"
-                className="btn btn-outline"
-                onClick={() => void loadWhitelist()}
-                disabled={isWhitelistLoading}
-                aria-label="Tải lại danh sách an toàn"
-              >
-                <RefreshCw size={15} className={isWhitelistLoading ? "spin" : ""} />
-                Làm mới
-              </button>
-
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => setIsWhitelistModalOpen(true)}
-              >
-                <Plus size={16} />
-                Thêm IP an toàn
-              </button>
-            </div>
-          </div>
-
-          {filteredWhitelist.length === 0 ? (
-            <div className="empty-state-card">
-              <ShieldCheck size={36} style={{ color: "var(--status-ok)" }} />
-              <h3>
-                {whitelistSearch.trim()
-                  ? "Không tìm thấy IP hoặc CIDR phù hợp"
-                  : "Chưa có IP an toàn nào"}
-              </h3>
-              <p>
-                {whitelistSearch.trim()
-                  ? "Thử xóa hoặc đổi từ khóa tìm kiếm để xem toàn bộ danh sách an toàn."
-                  : "Thêm các mạng nội bộ hoặc IP tin cậy để bảo vệ hệ thống khỏi việc tự chặn nhầm."}
-              </p>
-              {!whitelistSearch.trim() && (
-                <button
-                  type="button"
-                  className="btn btn-outline"
-                  onClick={() => setIsWhitelistModalOpen(true)}
-                >
-                  <Plus size={15} /> Thêm IP an toàn đầu tiên
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="table-scroll">
-              <table className="host-table" aria-label="Bảng IP an toàn">
-                <thead>
-                  <tr>
-                    <th scope="col">IP / CIDR</th>
-                    <th scope="col">Mô tả</th>
-                    <th scope="col">Dự án áp dụng</th>
-                    <th scope="col">Thời điểm thêm</th>
-                    <th scope="col" style={{ textAlign: "right" }}>Thao tác</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredWhitelist.map((item) => (
-                    <tr key={item.id}>
-                      <td>
-                        <div className="cidr-cell">
-                          <ShieldCheck size={14} style={{ color: "var(--status-ok)" }} />
-                          <code className="font-mono ip-pill-safe">{item.cidr}</code>
-                        </div>
-                      </td>
-                      <td>
-                        <span>{item.description || "—"}</span>
-                      </td>
-                      <td>
-                        <span className="project-badge">{getProjectName(item.project_id)}</span>
-                      </td>
-                      <td>
-                        <span title={item.created_at}>{formatRelativeTime(item.created_at)}</span>
-                      </td>
-                      <td style={{ textAlign: "right" }}>
-                        <button
-                          type="button"
-                          className="icon-button danger-icon-button"
-                          aria-label={`Xóa IP ${item.cidr}`}
-                          title="Xóa khỏi danh sách an toàn"
-                          onClick={() => void handleDeleteWhitelist(item)}
-                          disabled={deletingWhitelistId === item.id}
-                        >
-                          <Trash2 size={15} />
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* TAB 2: Defense Policies */}
-      {activeTab === "policies" && (
-        <section className="policies-container-section" aria-label="Danh mục chính sách bảo vệ">
-          {policies.length === 0 && isPoliciesLoading ? (
-            <div className="panel empty-state-card">
-              <Sliders size={32} style={{ color: "var(--text-muted)" }} />
-              <h3>Đang tải bộ chính sách chuẩn...</h3>
-              <p>Hệ thống đang đồng bộ danh sách quy tắc bảo vệ từ Controller.</p>
-            </div>
-          ) : (
-            <div className="policies-grid-2x2">
-            {policies.map((policy) => {
-              const isToggling = togglingPolicyId === policy.id;
-
-              return (
-                <article
-                  key={policy.id}
-                  className={`panel policy-card ${policy.is_active ? "policy-card-active" : "policy-card-disabled"}`}
-                >
-                  <div className="policy-card-header">
-                    <div>
-                      <div className="policy-card-eyebrow">
-                        <span className="detector-event-tag font-mono">
-                          {policy.event_type}
-                        </span>
-                      </div>
-                      <h3>{policy.name}</h3>
-                    </div>
-                    <button
-                      type="button"
-                      className="icon-button"
-                      aria-label={`Chỉnh sửa chính sách ${policy.name}`}
-                      title="Chỉnh sửa thông số chính sách"
-                      onClick={() => setEditingPolicy(policy)}
-                    >
-                      <Edit3 size={15} />
-                    </button>
-                  </div>
-
-                  <div className="policy-meta-grid">
-                    <div className="policy-meta-item">
-                      <span className="meta-label">Hành động</span>
-                      <strong className="meta-value">
-                        {policy.action_type === "ADAPTIVE"
-                          ? "Tự động thích ứng"
-                          : policy.action_type === "BLOCK_IP_NFTABLES"
-                          ? "Khóa IP tường lửa"
-                          : policy.action_type === "RATE_LIMIT"
-                          ? "Giới hạn tốc độ"
-                          : policy.action_type === "CLEAR_OS_CACHE"
-                          ? "Giải phóng bộ nhớ đệm"
-                          : policy.action_type === "ALERT_ONLY"
-                          ? "Chỉ cảnh báo"
-                          : "Khởi động lại dịch vụ"}
-                      </strong>
-                    </div>
-
-                    <div className="policy-meta-item">
-                      <span className="meta-label">
-                        {policy.action_type === "ADAPTIVE"
-                          ? "Tác động"
-                          : policy.action_type === "ALERT_ONLY"
-                          ? "Tác động"
-                          : policy.action_type === "RESTART_SERVICE" || policy.action_type === "CLEAR_OS_CACHE"
-                          ? "Tác động"
-                          : policy.action_type === "RATE_LIMIT"
-                          ? "Thời gian áp dụng"
-                          : "Thời gian chặn IP"}
-                      </span>
-                      <strong className="meta-value">
-                        {policy.action_type === "ADAPTIVE"
-                          ? "Theo mức độ quá tải"
-                          : policy.action_type === "ALERT_ONLY"
-                          ? "Chỉ ghi nhận"
-                          : policy.action_type === "RESTART_SERVICE" || policy.action_type === "CLEAR_OS_CACHE"
-                          ? "Tức thời"
-                          : formatPolicyDuration(policy.block_duration_seconds)}
-                      </strong>
-                    </div>
-
-                    <div className="policy-meta-item">
-                      <span className="meta-label">Thời gian nghỉ</span>
-                      <strong className="meta-value">
-                        <Clock size={12} style={{ display: "inline", verticalAlign: "middle", marginRight: 4 }} />
-                        {formatPolicyDuration(policy.cooldown_seconds)}
-                      </strong>
-                    </div>
-                  </div>
-
-                  <div className="policy-controls">
-                    <div className="policy-toggle-row">
-                      <div className="toggle-info">
-                        <strong>{policy.is_active ? "Đang bật" : "Đang tắt"}</strong>
-                        <small>
-                          {!policy.is_active
-                            ? "Chỉ ghi nhận sự cố — không tự động can thiệp máy chủ"
-                            : policy.action_type === "ALERT_ONLY" || !policy.is_auto_execute
-                              ? "Tự động ghi nhận và cảnh báo sự cố theo thời gian thực"
-                              : "Tự động kích hoạt bảo vệ khi phát hiện sự cố"}
-                        </small>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={policy.is_active}
-                        className={`toggle-switch ${policy.is_active ? "toggle-on" : "toggle-off"}`}
-                        onClick={() => void handleToggleActive(policy)}
-                        disabled={isToggling}
-                        aria-label={`Bật tắt chính sách ${policy.name}`}
-                      >
-                        <span className="toggle-handle" />
-                      </button>
-                    </div>
-                  </div>
-                </article>
-              );
-            })}
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Add Whitelist Modal */}
-      <AddWhitelistModal
-        isOpen={isWhitelistModalOpen}
-        onClose={() => setIsWhitelistModalOpen(false)}
-        projectId={effectiveProjectId}
-        existingWhitelist={whitelist}
-        onWhitelistCreated={handleWhitelistCreated}
-      />
-
-      {/* Edit Policy Modal */}
-      <EditPolicyModal
-        isOpen={Boolean(editingPolicy)}
-        onClose={() => setEditingPolicy(null)}
-        policy={editingPolicy}
-        onPolicyUpdated={handlePolicyUpdated}
-      />
+  function saved(message:string) {
+    onNotify?.({id:"policies",type:"settings",title:"Chính sách bảo vệ",message});
+    reload(v=>v+1);
+  }
+  async function mutate(operation:()=>Promise<unknown>, message:string) {
+    setBusy(true);
+    try { await operation(); saved(message); }
+    catch(e) { window.alert(e instanceof Error ? e.message : "Không lưu được thay đổi."); }
+    finally {setBusy(false);}
+  }
+  function group(network:boolean) {
+    const rows=(policies??[]).filter(p=>networkRule(p.event_type)===network).sort((a,b)=>(a.priority??100)-(b.priority??100));
+    const configurable = rows.filter(automaticRule);
+    const title=network?"Mạng":"Tài nguyên";
+    if (!rows.length) return null;
+    return <section className="sx-panel">
+      <div className="ops-tools"><h2>{title}</h2><span>{configurable.filter(automaticEnabled).length}/{configurable.length} đang bật</span></div>
+      <Records rows={rows} label={title} empty="" headers={["Chính sách","Phản ứng",...(network?["Thời hạn chặn"]:[]),"Thời gian nghỉ","Tự động","Sửa"]}
+        render={p=>{
+          const rule = automaticRule(p);
+          const active = automaticEnabled(p);
+          const supported = !!rule || p.action_type === "ALERT_ONLY";
+          const change = active ? "Tắt" : "Bật";
+          return <tr key={p.id}>
+            <td><strong>{p.name}</strong><details><summary>Điều kiện phát hiện</summary>{condition(p.event_type)}{rule?.hint && <p>{rule.hint}</p>}</details></td>
+            <td>{!supported ? "Chưa hỗ trợ" : active ? rule?.label : "Chỉ cảnh báo"}</td>
+            {network && <td>{active ? formatPolicyDuration(p.block_duration_seconds) : "—"}</td>}
+            <td>{p.cooldown_seconds?formatPolicyDuration(p.cooldown_seconds):"Không nghỉ"}</td>
+            <td>{rule ? <button role="switch" aria-checked={active} className="ops-switch" aria-label={`Tự động xử lý ${p.name}`}
+              disabled={busy || !!error}
+              onClick={()=>{
+                const impact = active ? "Hệ thống vẫn ghi nhận cảnh báo." : rule.label + ". " + rule.hint;
+                if (window.confirm(`${change} tự động xử lý “${p.name}”?\n${impact}`)) {
+                  void mutate(async () => {
+                    const updated = await updatePolicy(p.id, toggleAutomatic(p));
+                    setPolicies(current => current?.map(row => row.id === updated.id ? updated : row));
+                  }, `Đã ${change.toLowerCase()} tự động xử lý · ${p.name}`);
+                }
+              }}><i/>{active?"Bật":"Tắt"}</button> : "—"}</td>
+            <td><button className="icon-button" disabled={!supported || busy || !!error} aria-label={`Chỉnh sửa chính sách ${p.name}`}
+              onClick={()=>edit(p)}><Pencil size={15}/></button></td>
+          </tr>;
+        }}/>
+    </section>;
+  }
+  const fixed = systemAddresses(system);
+  const roles = new Map(fixed.map(row=>[row.addresses[0],row.role]));
+  const entries = [...fixed,...localAddresses(nodes)];
+  const matches = (...values: (string|null|undefined)[]) =>
+    values.join(" ").toLowerCase().includes(query.trim().toLowerCase());
+  return <section className="ops">
+    <div className="ops-tabs">
+      <button aria-pressed={tab==="policies"} onClick={()=>setTab("policies")}>Chính sách tự động</button>
+      <button aria-pressed={tab==="whitelist"} onClick={()=>setTab("whitelist")}>Danh sách an toàn</button>
     </div>
-  );
+    {error && <div role="alert">{error} <button className="text-button" onClick={()=>reload(v=>v+1)}>Thử lại</button></div>}
+    {tab==="policies" ? <>
+      {group(true)}{group(false)}
+      {!policies?.length && !error && <div className="sx-panel ops-empty empty-state-card">{policies?"Dự án chưa có chính sách.":"Đang tải…"}</div>}
+      <p className="ops-note">Khi tắt tự động, hệ thống vẫn ghi nhận sự cố và cảnh báo. <a href="#events">Nhật ký thay đổi</a></p>
+    </> : <>
+      <section className="sx-panel project-addresses">
+        <div className="ops-tools"><h2>Địa chỉ an toàn của dự án</h2>
+          <input id="ops-search" type="search" aria-label="Tìm địa chỉ an toàn" placeholder="Tìm IP, máy chủ, vai trò…" value={query} onChange={e=>setQuery(e.target.value)}/>
+          <button className="btn btn-primary" disabled={!safe || busy || !!error} onClick={()=>add(true)}>Thêm địa chỉ</button>
+        </div>
+        <Records label="Danh sách an toàn" key={query} rows={(safe??[]).filter(i=>matches(i.cidr,i.description,roles.get(i.cidr)))}
+          headers={["IP / CIDR","Mô tả","Thao tác"]} empty={safe?"Không có địa chỉ phù hợp":"Chưa có dữ liệu"}
+          render={i=><tr key={i.id}><td>{i.cidr}{roles.has(i.cidr) && <small>Cũng được hệ thống bảo vệ</small>}</td>
+            <td>{roles.has(i.cidr) ? <AddressRole role={roles.get(i.cidr)!}/> : i.description || "—"}
+              {roles.has(i.cidr) && i.description && i.description !== roles.get(i.cidr)
+                && i.description !== "Level 2 controller / VM administration" && <small>{i.description}</small>}</td>
+            <td><button className="text-button" disabled={busy || !!error} onClick={()=>{
+              const notice = roles.has(i.cidr) ? "\nHệ thống vẫn bảo vệ địa chỉ này trên tất cả máy chủ." : "";
+              if(window.confirm(`Xóa ${i.cidr} khỏi danh sách an toàn của dự án?${notice}`))
+                void mutate(()=>deleteWhitelist(i.id),`Đã xóa ${i.cidr}`);
+            }}>Xóa</button></td></tr>}/>
+      </section>
+      <section className="sx-panel protected-addresses">
+        <div className="ops-tools"><h2>Địa chỉ hệ thống bảo vệ</h2><span>Chỉ đọc</span></div>
+        <Records label="Địa chỉ hệ thống" key={query}
+          rows={entries.filter(row=>matches(row.role,row.scope,...row.addresses))}
+          headers={["IP / CIDR","Địa chỉ dùng cho","Được bảo vệ trên"]}
+          empty={query.trim()?"Không có địa chỉ phù hợp":"Chưa có địa chỉ hệ thống"}
+          render={row=><tr key={row.key}>
+            <td>{row.addresses.map(ip=><span key={ip}>{ip}</span>)}</td>
+            <td><AddressRole role={row.role}/></td><td>{row.scope}</td>
+          </tr>}/>
+        <p className="ops-note">Xóa địa chỉ ở bảng trên vẫn giữ nguyên quy tắc bảo vệ ở bảng này.</p>
+      </section>
+    </>}
+    {editing && <EditPolicyModal isOpen policy={editing} onClose={()=>edit(null)} onPolicyUpdated={p=>saved("Đã lưu · "+p.name)}/>}
+    {adding && project && <AddWhitelistModal isOpen projectId={project} existingWhitelist={safe} onClose={()=>add(false)}
+      onWhitelistCreated={i=>saved("Đã thêm "+i.cidr)}/>}
+  </section>;
 }

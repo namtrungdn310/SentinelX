@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinelx_controller.infrastructure.database.locking import lock_node_transaction
@@ -29,6 +29,18 @@ class IncidentRepository:
         """Cập nhật trạng thái sự cố."""
         await self._session.flush()
         return incident
+
+    async def delete_resolved(self, project_id: uuid.UUID, ids: set[uuid.UUID]) -> int:
+        result = await self._session.execute(
+            delete(IncidentModel)
+            .where(
+                IncidentModel.project_id == project_id,
+                IncidentModel.id.in_(ids),
+                IncidentModel.status == "RESOLVED",
+            )
+            .returning(IncidentModel.id)
+        )
+        return len(result.all())
 
     async def delete(self, incident: IncidentModel) -> None:
         """Xóa bản ghi sự cố khỏi database."""

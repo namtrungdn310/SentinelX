@@ -9,18 +9,38 @@ from typing import Any, Literal
 
 import psutil
 
-from sentinelx_common.contracts.telemetry import MetricSample
+from sentinelx_common.contracts.telemetry import MetricSample, ServiceMemory
 
 logger = logging.getLogger("sentinelx_agent.collectors.real")
 
 
+def read_service_memory(
+    unit: str, root: Path = Path("/sys/fs/cgroup/system.slice")
+) -> ServiceMemory | None:
+    if not re.fullmatch(r"[a-zA-Z0-9_.@-]{1,120}\.service", unit):
+        return None
+    try:
+        high = (root / unit / "memory.high").read_text().strip()
+        if high == "max":
+            return None
+        return ServiceMemory(
+            unit=unit,
+            current_bytes=int((root / unit / "memory.current").read_text()),
+            high_bytes=int(high),
+        )
+    except (OSError, ValueError):
+        return None
+
+
 class RealResourceCollector:
-    """System metrics; call collect in a worker because CPU sampling takes 100ms."""
+    """Measure resource use between consecutive polls of this agent."""
 
     def __init__(self, disk_path: str | None = None) -> None:
+        self._unit = os.getenv("SENTINELX_MONITORED_MEMORY_UNIT", "")
         self._disk_path = disk_path or self._detect_default_mount()
 
         self._prev_network = self._read_network()
+        self._prev_cpu = self._cpu_counters()
         # Best-effort prime of psutil process CPU baseline so the first high-CPU
         # spike reports accurate per-process CPU attribution.
         try:
@@ -28,6 +48,30 @@ class RealResourceCollector:
                 pass
         except (OSError, psutil.Error):
             pass
+
+    @staticmethod
+    def _cpu_counters() -> dict[str, float]:
+        # Guest time on Linux is already included in user/nice. Windows
+        # interrupt and DPC counters are already included in system time.
+        return {
+            name: float(value)
+            for name, value in psutil.cpu_times()._asdict().items()
+            if name not in {"guest", "guest_nice", "interrupt", "dpc"}
+        }
+
+    def _cpu_usage(self) -> float:
+        # asyncio.to_thread can change worker threads between two polls.
+        # Keep the baseline on the collector, not in psutil's thread-local cache.
+        previous = self._prev_cpu
+        current = self._cpu_counters()
+        self._prev_cpu = current
+        delta = {key: max(value - previous.get(key, value), 0.0) for key, value in current.items()}
+        total = sum(delta.values())
+        if total <= 0 or current.keys() != previous.keys():
+            # Immediate first poll or reset: take a fresh, bounded measurement.
+            return float(psutil.cpu_percent(interval=0.5))
+        idle = delta.get("idle", 0.0) + delta.get("iowait", 0.0)
+        return 100 * (total - idle) / total
 
     @staticmethod
     def _read_network() -> tuple[int, int] | None:
@@ -172,9 +216,7 @@ class RealResourceCollector:
         This method reads CPU, RAM, Disk, and Network IO counters.
         It is designed to be executed inside a worker thread via asyncio.to_thread.
         """
-        # A bounded window is independent of thread-local previous-call state.
-        cpu_raw = float(psutil.cpu_percent(interval=0.1))
-        cpu_pct = max(0.0, min(100.0, cpu_raw))
+        cpu_pct = max(0.0, min(100.0, self._cpu_usage()))
 
         # 2. Memory Usage
         mem = psutil.virtual_memory()
@@ -218,6 +260,7 @@ class RealResourceCollector:
             observed_at=datetime.now(UTC),
             cpu_percent=round(cpu_pct, 2),
             memory_percent=round(mem_pct, 2),
+            service_memory=read_service_memory(self._unit) if self._unit else None,
             disk_percent=round(disk_pct, 2) if disk_pct is not None else None,
             network_rx_bytes=rx_delta,
             network_tx_bytes=tx_delta,

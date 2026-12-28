@@ -58,7 +58,7 @@ def get_network_service(
         repository=NetworkRepository(session),
         nodes=nodes,
         hub=hub,
-        publisher=CommittedPublisher(background_tasks, hub),
+        publisher=CommittedPublisher(background_tasks, hub, session),
         detection_service=detection_service,
         incident_service=incident_service,
         policy_service=policy_service,

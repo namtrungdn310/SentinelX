@@ -51,10 +51,9 @@ class NodeModel(Base, TimestampMixin):
         String(255),
         nullable=False,
     )
-    ip_address: Mapped[str] = mapped_column(
-        String(45),
-        nullable=False,
-    )
+    display_name: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(45), nullable=True)
+    lb_backend_ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
     os_info: Mapped[str | None] = mapped_column(
         String(255),
         nullable=True,

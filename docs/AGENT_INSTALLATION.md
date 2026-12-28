@@ -2,7 +2,7 @@
 
 Hướng dẫn triển khai Agent trên máy Linux thật / VM (Ubuntu 22.04/24.04, Debian 12) bằng `deploy/agent/manage.py`.
 
-Sau khi cài, ONLINE xác nhận heartbeat. Trong chi tiết máy chủ, kiểm tra riêng
+Sau khi cài, ONLINE xác nhận heartbeat. Qua API máy chủ, kiểm tra riêng
 resource/capture/firewall readiness; capture cần đúng interface và NET_RAW,
 firewall cần mode nftables và NET_ADMIN. `manage.py check` kiểm tra cấu hình/cài đặt,
 không thay thế kiểm chứng service thật hoặc packet capture dưới systemd.
@@ -11,15 +11,21 @@ Hai laptop Windows + Ubuntu dùng hướng dẫn [Level 2](LEVEL2_RUNBOOK.md).
 
 ---
 
-## 1. Self-Service Bundle (Khuyến nghị)
+## Thêm máy từ dashboard
+
+Quản trị viên đặt `SENTINELX_AGENT_CONTROLLER_URL` trên Controller bằng địa chỉ LAN hoặc Tailscale mà máy Linux truy cập được. Ví dụ `http://100.64.0.10:8000`. Kiểm tra các gói cần thiết ở phần dưới và dùng kênh quản trị tin cậy.
+
+Trong **Tổng quan → Máy chủ → Thêm máy chủ**, để trống tên nếu muốn dùng hostname. Chọn **Tạo lệnh cài đặt**, xem tùy chọn thu thập mạng và tường lửa, rồi sao chép lệnh vào terminal Linux của máy mới. Lệnh kiểm tra SHA-256 và đăng ký dịch vụ systemd. Lệnh chứa mã dùng một lần có hạn một giờ và có thể lưu trong lịch sử shell. Nếu cần cấp lại, mở chi tiết máy đang chờ thay vì tạo máy khác.
+
+Kiểm tra thông tin Agent báo về. Khi cần nhận tải, vào **Cân bằng tải**, chọn IP mà LB truy cập được và cổng HTTP của ứng dụng. Không dùng địa chỉ NAT trùng giữa các laptop. Nếu IP dịch vụ đổi, đưa máy khỏi nhóm rồi chọn lại IP.
+
+## 1. Self-Service Bundle
 
 Controller build sẵn gói Agent (bằng `scripts/build_agent_bundle.py`) và phục vụ trực tiếp qua:
 - Metadata: `GET /api/v1/system/agent-bundle`
 - Tải gói: `GET /api/v1/system/agent-bundle/download`
 
-Trên Dashboard, vào **Thêm máy chủ → tab "Cài chuẩn Linux (systemd)"** để lấy lệnh copy-paste đã điền sẵn `controller-url`, `node-id`, SHA-256 checksum, và tùy chọn bật capture/defense.
-
-Hoặc build thủ công trên máy dev:
+Để tạo gói thủ công trên máy phát triển, chạy lệnh sau.
 
 ```bash
 uv run python scripts/build_agent_bundle.py --output dist/agent-bundle
@@ -29,7 +35,7 @@ uv run python scripts/build_agent_bundle.py --output dist/agent-bundle
 
 ## 2. Yêu cầu hệ thống trên node Linux
 
-- `python3`, `systemd`, `uv` (đặt trong `/usr/local/bin/uv` hoặc truyền `--uv /path/to/uv`).
+- `sudo`, `curl`, `tar`, `sha256sum`, `python3`, `systemd`, `uv` (đặt trong `/usr/local/bin/uv` hoặc truyền `--uv /path/to/uv`).
 - Thu thập mạng (M2, opt-in): gói `libpcap0.8` (`sudo apt install -y libpcap0.8`).
 - Phòng thủ `nftables` (M7, opt-in): gói `nftables` (`sudo apt install -y nftables`).
 
@@ -77,6 +83,26 @@ sudo python3 manage.py uninstall    # Gỡ service (tùy chọn giữ state/conf
 ---
 
 ## 5. Kiểm tra vận hành & Debug
+
+### Nhịp cập nhật trên Dashboard
+
+Bản cài mới qua `manage.py install` đặt `telemetry_interval_seconds: 5` và
+`telemetry_batch_size: 1`. Controller có thể đổi chu kỳ đo theo cấu hình dự án.
+Agent tính CPU từ chênh lệch bộ đếm giữa hai lần thu thập rồi gửi từng mẫu.
+Máy nhàn rỗi vẫn có thể báo 0%. Khi đường truyền gián đoạn, mẫu giữ trong bộ đệm
+có thể đến sát nhau sau khi kết nối lại.
+
+`manage.py update` giữ cấu hình cũ. Với máy đã cài, có thể đặt
+`SENTINELX_TELEMETRY_BATCH_SIZE=1` trong phần `[Service]` bằng dòng
+`Environment=SENTINELX_TELEMETRY_BATCH_SIZE=1` trong tệp bổ sung của systemd
+`/etc/systemd/system/sentinelx-agent.service.d/stream.conf`. Sau khi sửa,
+chạy `sudo systemctl daemon-reload` và `sudo systemctl restart sentinelx-agent`.
+
+Ở trang Tổng quan, đối chiếu cột **Mẫu cuối** với `observed_at` của từng máy.
+Sau 30 giây không có mẫu mới, bảng đánh dấu mẫu cũ và loại số liệu đó khỏi
+tổng tài nguyên. CPU được tính theo số vCPU, RAM theo dung lượng từng máy.
+RX và TX chia số byte của kỳ đo cho số giây giữa hai mẫu. Tốc độ yêu cầu
+cần hai lần đọc bộ đếm của bộ cân bằng tải kể từ khi mở trang.
 
 ```bash
 sudo systemctl status sentinelx-agent

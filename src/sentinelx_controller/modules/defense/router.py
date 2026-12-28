@@ -12,6 +12,8 @@ from sentinelx_common.contracts.defense import (
     DefenseActionResponse,
     ManualDefenseActionCreateRequest,
 )
+from sentinelx_common.contracts.history import HistorySelection
+from sentinelx_controller.infrastructure.realtime.publisher import notify_change
 from sentinelx_controller.modules.defense.dependencies import get_defense_core
 from sentinelx_controller.modules.defense.service import DefenseService
 from sentinelx_controller.modules.recovery.router import get_recovery_service
@@ -29,6 +31,14 @@ def get_defense_service(
     return core
 
 
+@router.get("/protections/{project_id}")
+async def system_protections(
+    project_id: UUID,
+    service: Annotated[DefenseService, Depends(get_defense_service)],
+) -> dict[str, list[str]]:
+    return await service.system_protections(project_id)
+
+
 @router.get(
     "/actions",
     response_model=DefenseActionListResponse,
@@ -40,6 +50,7 @@ async def list_defense_actions(
     node_id: str | None = Query(default=None, description="Filter by node UUID"),
     incident_id: str | None = Query(default=None, description="Filter by incident UUID"),
     action_status: str | None = Query(default=None, alias="status", description="Filter by status"),
+    firewall_history: bool = Query(default=False),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> DefenseActionListResponse:
@@ -48,9 +59,22 @@ async def list_defense_actions(
         project_id_str=project_id,
         incident_id_str=incident_id,
         status_filter=action_status,
+        firewall_history=firewall_history,
         limit=limit,
         offset=offset,
     )
+
+
+@router.post(
+    "/history/delete",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(notify_change("incidents"))],
+)
+async def remove_firewall_history(
+    request: HistorySelection,
+    service: Annotated[DefenseService, Depends(get_defense_service)],
+) -> None:
+    await service.remove_firewall_history(request.project_id, request.ids)
 
 
 @router.get(

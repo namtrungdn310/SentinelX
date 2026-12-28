@@ -58,7 +58,10 @@ class RecoveryService:
     async def _broadcast(self, event: RealtimeEventType, recovery: RecoveryActionModel) -> None:
         message = RealtimeMessage(
             event=event.value,
-            data=self._to_response(recovery).model_dump(mode="json"),
+            data={
+                **self._to_response(recovery).model_dump(mode="json"),
+                "node_id": str(recovery.node_id) if recovery.node_id else None,
+            },
             timestamp=datetime.now(UTC),
         )
         if self._publisher:

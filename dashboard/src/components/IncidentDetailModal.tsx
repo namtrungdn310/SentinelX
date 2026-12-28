@@ -1,3 +1,5 @@
+import { useClock } from "../useClock";
+import { actionText, recoveryEvidence, decisionText, incidentStates, reaction, stamp } from "../protection";
 import { useId, useState, useEffect } from "react";
 import {
   Activity,
@@ -10,19 +12,15 @@ import {
   ShieldAlert,
   X,
 } from "lucide-react";
-import type { DefenseAction, DefensePolicy, Incident, IncidentDetail, Node } from "../types";
+import type { DefenseAction, Incident, IncidentDetail, Node } from "../types";
 import {
-  cancelDefenseAction,
-  fetchDefenseActions,
   fetchIncidentDetail,
-  revertDefenseAction,
   updateIncident,
 } from "../api";
 import {
-  classifyIncidentHandling,
+  nodeLabel,
   formatBytes,
   formatPortRanges,
-  resolveIncidentDefenseFailure,
   severityLabel,
 } from "../presentation";
 import { Modal } from "./Modal";
@@ -35,22 +33,23 @@ interface Props {
   onIncidentUpdated?: (updated: Incident) => void;
   onNotify?: (toast: SecurityToastPayload) => void;
   nodes?: Node[];
-  policies?: DefensePolicy[];
+  revision?: number;
   defenseActions?: DefenseAction[];
   initialDetail?: IncidentDetail | null;
 }
 
 export function IncidentDetailModal({
-  incident,
+  incident: incoming,
   isOpen,
   onClose,
   onIncidentUpdated,
   onNotify,
   nodes,
-  policies,
-  defenseActions,
+  revision,
+  defenseActions = [],
   initialDetail,
 }: Props) {
+  const now = useClock();
   const id = useId();
   const [detail, setDetail] = useState<IncidentDetail | null>(initialDetail ?? null);
   const [loading, setLoading] = useState(false);
@@ -58,14 +57,15 @@ export function IncidentDetailModal({
   const [copiedId, setCopiedId] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const incidentId = incoming?.id;
   useEffect(() => {
-    if (!incident || initialDetail) return;
+    if (!incidentId || initialDetail) return;
     let isMounted = true;
     const timer = window.setTimeout(() => {
       setLoading(true);
-      void fetchIncidentDetail(incident.id)
+      void fetchIncidentDetail(incidentId)
         .then((data) => {
-          if (isMounted) setDetail(data);
+          if (isMounted) { setDetail(data); setError(null); }
         })
         .catch((err: unknown) => {
           if (isMounted) setError(err instanceof Error ? err.message : "Lỗi tải chi tiết sự cố");
@@ -79,106 +79,46 @@ export function IncidentDetailModal({
       isMounted = false;
       window.clearTimeout(timer);
     };
-  }, [incident, initialDetail]);
+  }, [incidentId, initialDetail, revision]);
 
+  const incident = detail ?? incoming;
   if (!isOpen || !incident) return null;
-
-  const handleResolve = async () => {
+  const linked = defenseActions.filter(a => a.incident_id === incident.id);
+  const blocked = linked.some(a => a.action_type === "BLOCK_IP_NFTABLES" &&
+    ["PENDING","SENT","APPLIED"].includes(a.status));
+  const handleResolve = async (status: "RESOLVED" | "FALSE_POSITIVE") => {
+    if (!window.confirm(`Xác nhận chuyển “${incident.title}” sang “${incidentStates[status]}”?`)) return;
+    setResolving(true);
     try {
-      setResolving(true);
-      setError(null);
-
-      const actions = await fetchDefenseActions({ incidentId: incident.id, limit: 100 });
-      const sentActions = actions.filter((a) => a.status === "SENT");
-      if (sentActions.length > 0) {
-        setError(
-          "Đang có lệnh phòng thủ đã gửi tới Agent chờ phản hồi (SENT). Vui lòng đợi Agent xác nhận xong trước khi đánh dấu đã giải quyết."
-        );
-        return;
-      }
-
-      const pendingActions = actions.filter((a) => a.status === "PENDING");
-      if (pendingActions.length > 0) {
-        await Promise.all(pendingActions.map((a) => cancelDefenseAction(a.id)));
-      }
-
-      const appliedBlocks = actions.filter(
-        (a) => a.status === "APPLIED" && a.action_type === "BLOCK_IP_NFTABLES"
-      );
-      if (appliedBlocks.length > 0) {
-        await Promise.all(appliedBlocks.map((a) => revertDefenseAction(a.id)));
-      }
-
-      const updated = await updateIncident(incident.id, {
-        status: "RESOLVED",
-      });
-      setDetail((prev) => (prev ? { ...prev, ...updated } : null));
+      const updated = await updateIncident(incident.id, { status });
+      onNotify?.({ id: incident.id, type: "recovery", title: incidentStates[status], message: incident.title });
       onIncidentUpdated?.(updated);
-
-      const details: string[] = [];
-      if (pendingActions.length > 0) {
-        details.push(`đã hủy ${pendingActions.length} lệnh chờ Agent tải`);
-      }
-      if (appliedBlocks.length > 0) {
-        details.push(`đã tạo ${appliedBlocks.length} lệnh gỡ chặn nftables`);
-      }
-      onNotify?.({
-        id: `incident-resolve-${incident.id}-${Date.now()}`,
-        type: "recovery",
-        title: "Đã đánh dấu giải quyết sự cố",
-        message:
-          details.length > 0
-            ? `${incident.title}: ${details.join(", ")}.`
-            : `${incident.title}: đã chuyển sang trạng thái Đã giải quyết.`,
-        targetView: "incidents",
-      });
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Lỗi giải quyết sự cố");
-    } finally {
-      setResolving(false);
-    }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Không cập nhật được sự cố");
+    } finally { setResolving(false); }
   };
-
-  const firstEvent = detail?.events?.[0];
-  const handling = classifyIncidentHandling(
-    incident,
-    policies ?? [],
-    firstEvent?.detector_name,
-  );
-
-  const defenseFailure =
-    handling.mode === "auto"
-      ? resolveIncidentDefenseFailure(incident, defenseActions)
-      : null;
-
-  const statusTone =
-    incident.status === "RESOLVED"
-      ? "ok"
-      : incident.status === "MITIGATING"
-        ? "info"
-        : incident.status === "FALSE_POSITIVE"
-          ? "unknown"
-          : defenseFailure
-            ? "crit"
-            : "pending";
-
-  const statusLabel =
-    incident.status === "RESOLVED"
-      ? "Đã giải quyết"
-      : incident.status === "MITIGATING"
-        ? "Đang kích hoạt"
-        : incident.status === "DETECTED"
-          ? handling.mode === "auto"
-            ? defenseFailure === "DELIVERY_FAILED"
-              ? "Tải lệnh bị lỗi"
-              : defenseFailure === "EXECUTION_FAILED"
-                ? "Kích hoạt bị lỗi"
-                : "Đang chờ Agent tải lệnh"
-            : "Đang diễn ra"
-          : incident.status === "FALSE_POSITIVE"
-            ? "Báo động giả"
-            : incident.status;
-
+  const firstEvent = detail?.events[0];
+  const statusTone = incident.resolved_at ? "ok" : "warn";
+  const statusLabel = incidentStates[incident.status];
+  const timeline = [
+    { at: incident.started_at, label: "Phát hiện sự cố" },
+    ...(detail?.decisions ?? []).map(d => ({ at: d.created_at, label: decisionText(d) })),
+    ...linked.flatMap(a => {
+      const name = a.action_type === "RESTART_WORKLOAD" ? "Khởi động lại dịch vụ" :
+        a.action_type === "CLEAR_APP_CACHE" ? "Dọn bộ nhớ đệm danh mục" :
+        a.action_type === "UNBLOCK_IP_NFTABLES" ? "Gỡ chặn" :
+        a.action_type === "ALERT_ONLY" ? "Cảnh báo" : a.action_type === "BLOCK_IP_NFTABLES" ? "Chặn IP" : "Khôi phục dịch vụ";
+      const items = [{ at: a.created_at, label: "Tạo lệnh · " + name }];
+      const evidence = recoveryEvidence(a);
+      if (a.agent_ack_at) items.push({ at: a.agent_ack_at, label: "Agent · " +
+        (a.action_type === "BLOCK_IP_NFTABLES" && ["APPLIED","REVERTED"].includes(a.status)
+          ? "Đã chặn IP" : actionText(a, now)) + (evidence ? " · " + evidence : "") });
+      if (a.effective_until && Date.parse(a.effective_until) <= now && a.status === "APPLIED")
+        items.push({ at: a.effective_until, label: "Hết thời hạn chặn" });
+      return items;
+    }),
+    ...(incident.resolved_at ? [{ at: incident.resolved_at, label: statusLabel }] : []),
+  ].sort((a,b)=>Date.parse(a.at)-Date.parse(b.at));
   const severityTone =
     incident.severity === "CRITICAL"
       ? "crit"
@@ -199,10 +139,10 @@ export function IncidentDetailModal({
       <div className="modal-header">
         <div>
           <span className="modal-eyebrow">
-            <ShieldAlert size={15} /> Sự cố an ninh
+            <ShieldAlert size={15} /> <span>Sự cố</span>
             {incidentNode && (
-              <span style={{ marginLeft: 6, fontWeight: 500 }}>
-                · Máy chủ <strong>{incidentNode.hostname}</strong> ({incidentNode.ip_address})
+              <span className="incident-host">
+                · Máy chủ <strong>{nodeLabel(incidentNode)}</strong> ({incidentNode.ip_address})
               </span>
             )}
           </span>
@@ -256,7 +196,7 @@ export function IncidentDetailModal({
           </div>
           <div className="meta-card">
             <span className="meta-label">Mức độ</span>
-            <span className={`severity-badge ${severityTone}`} style={{ width: "fit-content" }}>
+            <span className={`severity-badge ${severityTone}`}>
               {severityLabel(incident.severity)}
             </span>
           </div>
@@ -267,21 +207,30 @@ export function IncidentDetailModal({
               {statusLabel}
             </span>
           </div>
-          <div className="meta-card">
+          {!!targetedPorts?.length && <div className="meta-card meta-card-ports">
             <span className="meta-label">Cổng sự cố</span>
             <span className="meta-value font-mono" style={{ wordBreak: "break-all" }}>
               {formatPortRanges(targetedPorts)}
             </span>
-          </div>
+          </div>}
         </div>
 
         {incident.summary && (
           <div className="incident-summary-panel">
             <strong>Tóm tắt:</strong>
-            <p>{incident.summary}</p>
+            <p>{incident.summary.replaceAll(
+              "Đã khởi động lại dịch vụ demo và kiểm tra phản hồi",
+              "Đã khởi động lại dịch vụ và kiểm tra phản hồi",
+            )}</p>
           </div>
         )}
 
+        <section className="ops-timeline">
+          <h3>Phản ứng hệ thống</h3>
+          <strong>{reaction(incident,linked,now)}</strong>
+          {timeline.map((item,index)=><div key={index}><time>{stamp(item.at)}</time><span>{item.label}</span></div>)}
+          {(detail?.event_count ?? 0) > 100 && <small>Hiển thị 100 sự kiện và tối đa 100 quyết định mới nhất.</small>}
+        </section>
         <div className="incident-events-section">
           <div className="section-header">
             <h3>Sự kiện ({detail?.events?.length ?? incident.event_count})</h3>
@@ -323,7 +272,7 @@ export function IncidentDetailModal({
                   <div key={ev.id} className="incident-event-item">
                     <div className="event-item-top">
                       <div className="event-top-left">
-                        <span className="event-detector-tag">{ev.detector_name}</span>
+                        <span className="event-detector-tag">{ev.attacker_ip ? "Mạng" : "Tài nguyên"}</span>
                       </div>
                       <span className="event-time font-mono">
                         {new Date(ev.detected_at).toLocaleTimeString("vi-VN")}
@@ -477,9 +426,7 @@ export function IncidentDetailModal({
                         </div>
                       )}
 
-                      <div className="event-details-text font-mono">
-                        {JSON.stringify(ev.details, null, 2)}
-                      </div>
+                      <details><summary>Thông tin kỹ thuật</summary><pre className="event-details-text font-mono">{JSON.stringify({ detector: ev.detector_name, ...ev.details }, null, 2)}</pre></details>
                     </div>
                   </div>
                 );
@@ -502,17 +449,12 @@ export function IncidentDetailModal({
         >
           Đóng
         </button>
-        {(incident.status === "DETECTED" || incident.status === "MITIGATING") && (
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={handleResolve}
-            disabled={resolving || loading}
-          >
-            <CheckCircle2 size={16} />
-            {resolving ? "Đang cập nhật..." : "Đánh dấu đã giải quyết"}
-          </button>
-        )}
+        {["DETECTED","MITIGATING"].includes(incident.status) && (blocked ? <a className="btn btn-outline" href="#defense">Kiểm tra lệnh tại Tường lửa</a> : <>
+          <button className="btn btn-outline" disabled={resolving || loading || !detail}
+            onClick={()=>void handleResolve("FALSE_POSITIVE")}>Báo động giả</button>
+          <button className="btn btn-primary" disabled={resolving || loading || !detail}
+            onClick={()=>void handleResolve("RESOLVED")}><CheckCircle2 size={16}/>Đánh dấu đã giải quyết</button>
+        </>)}
       </div>
     </Modal>
   );

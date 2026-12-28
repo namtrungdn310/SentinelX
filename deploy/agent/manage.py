@@ -330,7 +330,7 @@ def install(layout: Layout, args: argparse.Namespace) -> None:
             "node_id": node_id,
             "telemetry_collector_type": "real",
             "telemetry_interval_seconds": 5,
-            "telemetry_batch_size": 5,
+            "telemetry_batch_size": 1,
             "telemetry_disk_path": "/",
             "identity_path": str(layout.state / "identity.json"),
             "network_capture_enabled": enable_capture,

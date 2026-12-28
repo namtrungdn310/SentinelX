@@ -2,18 +2,19 @@
 
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from sentinelx_controller.app import create_app
 from sentinelx_controller.config import ControllerSettings, DatabaseSettings
 from sentinelx_controller.infrastructure.database.base import Base
 from sentinelx_controller.infrastructure.database.session import get_db_session
-from sentinelx_controller.modules.nodes.models import AgentEnrollmentModel
+from sentinelx_controller.modules.nodes.models import AgentEnrollmentModel, NodeModel
 
 
 @pytest.fixture
@@ -109,6 +110,7 @@ async def test_agent_enrollment_complete_lifecycle(
         tokens_list = list_tokens_res.json()
         assert len(tokens_list) == 1
         assert tokens_list[0]["token_id"] == token_id
+        assert raw_token not in list_tokens_res.text
 
         # 5. Invalid token fails with 403
         bad_enroll_res = await client.post(
@@ -186,6 +188,27 @@ async def test_agent_enrollment_complete_lifecycle(
         node_details = get_node_res.json()
         assert node_details["hostname"] == "linux-worker-01-prod"
         assert node_details["os_info"] == "Ubuntu 24.04 LTS (kernel 6.8)"
+        path = f"/api/v1/nodes/{node_id}"
+        assert node_details["display_name"] is None
+        renamed = await client.patch(path, json={"display_name": "  Máy chủ chính  "})
+        assert renamed.status_code == 200
+        assert renamed.json()["display_name"] == "Máy chủ chính"
+        for key, value in (("hostname", "other"), ("ip_address", "10.10.1.51")):
+            rejected = await client.patch(path, json={key: value, "display_name": "other"})
+            assert rejected.status_code == 409
+        for invalid in ("  ", "x" * 61):
+            assert (await client.patch(path, json={"display_name": invalid})).status_code == 422
+        saved = (await client.get(path)).json()
+        assert saved["display_name"] == "Máy chủ chính"
+        assert saved["hostname"] == "linux-worker-01-prod"
+        assert saved["ip_address"] == "10.10.1.50"
+        async with session_factory.begin() as session:
+            await session.execute(
+                update(NodeModel).where(NodeModel.id == UUID(node_id)).values(status="offline")
+            )
+        assert (await client.patch(path, json={"ip_address": "10.10.1.51"})).status_code == 409
+        reset = await client.patch(path, json={"display_name": None})
+        assert reset.status_code == 200 and reset.json()["display_name"] is None
 
 
 @pytest.mark.asyncio
@@ -240,3 +263,59 @@ async def test_agent_enrollment_expired_token(
         )
         assert enroll_res.status_code == 403
         assert "expired" in enroll_res.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_provision_discover_and_pin_backend(
+    test_app: tuple[FastAPI, async_sessionmaker[AsyncSession]],
+) -> None:
+    app, _ = test_app
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        project = await client.post("/api/v1/projects", json={"name": "Discovery"})
+        params = {"project_id": project.json()["project_id"], "display_name": "Web"}
+        nodes = "/api/v1/nodes"
+        first = await client.post(nodes + "/provision", json=params)
+        second = await client.post(nodes + "/provision", json=params)
+        assert first.status_code == second.status_code == 201
+        assert first.headers["cache-control"] == "no-store"
+        assert first.json()["node"]["ip_address"] is None
+        assert first.json()["node"]["lb_role"] == "standalone"
+        for i, response in enumerate((first, second)):
+            payload = response.json()
+            node_id = payload["node"]["node_id"]
+            path = f"{nodes}/{node_id}"
+            enroll = {
+                "node_id": node_id, "enrollment_token": payload["enrollment_token"],
+                "hostname": f"web-{i}", "os_info": "Linux",
+                "addresses": [f"100.70.0.{i+1}", "192.168.1.8"],
+            }
+            if i:
+                replacement = await client.post(
+                    path + "/enrollment-tokens", json={"expires_in_hours": 1}
+                )
+                assert (await client.post(nodes + "/enroll", json=enroll)).status_code == 403
+                enroll["enrollment_token"] = replacement.json()["enrollment_token"]
+            invalid = dict(enroll, addresses=["127.0.0.1"])
+            assert (await client.post(nodes + "/enroll", json=invalid)).status_code == 422
+            agent = await client.post(nodes + "/enroll", json=enroll)
+            assert agent.status_code == 200
+            assert (await client.post(nodes + "/enroll", json=enroll)).status_code == 409
+            seen = (await client.get(path)).json()
+            assert seen["hostname"] == f"web-{i}" and seen["display_name"] == "Web"
+            assert seen["ip_address"] == f"100.70.0.{i+1}" and seen["os_info"] == "Linux"
+            lb = {"lb_role": "lb_backend", "lb_backend_port": 9000, "lb_backend_ip": "10.2.3.4"}
+            assert (await client.patch(path, json=lb)).status_code == 422
+            lb["lb_backend_ip"] = "192.168.1.8"
+            result = await client.patch(path, json=lb)
+            if i:
+                assert result.status_code == 409
+                continue
+            assert result.status_code == 200
+            heartbeat = await client.post(nodes + "/heartbeat", json={
+                "node_id": node_id, "agent_id": agent.json()["agent_id"], "sequence": 1,
+                "sent_at": datetime.now(UTC).isoformat(), "addresses": ["100.70.0.8"],
+            })
+            assert heartbeat.status_code == 200
+            changed = (await client.get(path)).json()
+            assert changed["ip_address"] == "100.70.0.8"
+            assert changed["lb_backend_ip"] == "192.168.1.8"

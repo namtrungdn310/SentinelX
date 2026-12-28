@@ -123,6 +123,15 @@ class NetworkAnomalyDetail(SentinelXBaseModel):
 class DetectionEventContract(SentinelXBaseModel):
     """Contract nội bộ đại diện cho một sự kiện bất thường do Detector bắn ra."""
 
+    @property
+    def resource_key(self) -> str:
+        """Separate the monitored service from host RAM without changing policy IDs."""
+        if isinstance(self.details, ResourceAnomalyDetail) and (
+            self.details.metric_name == "service_memory_percent"
+        ):
+            return f"{self.detector_name}:service"
+        return self.detector_name
+
     id: str = Field(
         default_factory=lambda: str(uuid.uuid4()),
         description="UUID của detection event",

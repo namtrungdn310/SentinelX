@@ -151,16 +151,22 @@ async def test_projects_and_nodes_flow(test_app: FastAPI) -> None:
             json={"active_profile": "resource_saving"},
         )
         assert node_override.status_code == 200
+        project_settings = await client.get(f"/api/v1/projects/{project_id}/settings")
+        assert project_settings.json()["active_profile"] == "high_sensitivity"
+        actual = {"telemetry": 2, "window": 6, "step": 2}
         hb2 = await client.post(
             "/api/v1/nodes/heartbeat",
             json={
                 "node_id": node_id,
                 "agent_id": agent_id,
                 "sequence": 2,
+                "running_cadence": actual,
                 "sent_at": "2026-11-23T10:00:10Z",
                 "command_protocol_version": 2,
             },
         )
         assert hb2.status_code == 200
+        current = await client.get(f"/api/v1/nodes/{node_id}")
+        assert current.json()["agent_capabilities"]["running_cadence"] == actual
         assert hb2.json()["next_interval_seconds"] == 10
         assert hb2.json()["telemetry_interval_seconds"] == 10.0

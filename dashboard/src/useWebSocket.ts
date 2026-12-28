@@ -42,67 +42,82 @@ export function useWebSocket({ onMessage, enabled = true }: Options = {}) {
     let socket: WebSocket | null = null;
     let retry: number | undefined;
     let ping: number | undefined;
+    let deadline: number | undefined;
     let started: number | null = null;
+
+    function disconnect() {
+      const current = socket;
+      socket = null;
+      window.clearTimeout(retry);
+      window.clearTimeout(deadline);
+      window.clearInterval(ping);
+      started = null;
+      if (current) current.close();
+      if (!disposed) setConnection(null);
+    }
+    function retryLater() {
+      disconnect();
+      if (!disposed && navigator.onLine !== false) retry = window.setTimeout(connect, 3000);
+    }
+    function probe() {
+      if (!socket || socket.readyState !== WebSocket.OPEN || started !== null) return;
+      started = performance.now();
+      deadline = window.setTimeout(retryLater, 10000);
+      socket.send(JSON.stringify({ event: "ping" }));
+    }
     function connect() {
-      if (disposed) return;
+      if (disposed || socket) return;
+      window.clearTimeout(retry);
       const current = new WebSocket(buildWebSocketUrl());
       socket = current;
+      deadline = window.setTimeout(retryLater, 10000);
       current.onopen = () => {
-        if (disposed) return;
-        started = null;
+        if (current !== socket) return;
+        window.clearTimeout(deadline);
         setConnection({ socket: current, latencyMs: null });
-        ping = window.setInterval(() => {
-          if (current.readyState === WebSocket.OPEN) {
-            if (started !== null) {
-              if (performance.now() - started >= 20000) {
-                setConnection(null);
-                current.close();
-              }
-              return;
-            }
-            started = performance.now();
-            current.send(JSON.stringify({ event: "ping" }));
-          }
-        }, 8000);
+        ping = window.setInterval(probe, 5000);
       };
       current.onmessage = (event) => {
-        if (disposed) return;
+        if (current !== socket) return;
+        let message: RealtimeMessage;
         try {
-          const message = JSON.parse(event.data) as RealtimeMessage;
-          if (
-            !message ||
-            typeof message.event !== "string" ||
-            !message.data ||
-            typeof message.data !== "object"
-          )
-            return;
-          if (message.event === "pong") {
-            if (started !== null) {
-              const latencyMs = Math.round(performance.now() - started);
-              setConnection({ socket: current, latencyMs });
-              started = null;
-            }
-            return;
-          }
-          onMessageRef.current?.(message);
+          message = JSON.parse(event.data);
         } catch {
-          /* Ignore malformed frames; keep the connection alive. */
+          return;
         }
+        if (typeof message?.event !== "string" || !message.data || typeof message.data !== "object") return;
+        if (message.event === "pong") {
+          if (started !== null) {
+            window.clearTimeout(deadline);
+            setConnection({ socket: current, latencyMs: Math.round(performance.now() - started) });
+            started = null;
+          }
+          return;
+        }
+        onMessageRef.current?.(message);
       };
-      current.onclose = () => {
-        if (disposed) return;
-        setConnection(null);
-        window.clearInterval(ping);
-        retry = window.setTimeout(connect, 3000);
+      current.onclose = current.onerror = () => {
+        if (current === socket) retryLater();
       };
-      current.onerror = () => current.close();
     }
+    function resume() {
+      if (document.hidden) return;
+      if (!socket) connect();
+      else if (started !== null && performance.now() - started >= 10000) {
+        disconnect();
+        connect();
+      } else probe();
+    }
+    window.addEventListener("offline", disconnect);
+    window.addEventListener("online", resume);
+    document.addEventListener("visibilitychange", resume);
     connect();
     return () => {
       disposed = true;
-      window.clearTimeout(retry);
-      window.clearInterval(ping);
-      socket?.close();
+      window.removeEventListener("offline", disconnect);
+      window.removeEventListener("online", resume);
+      document.removeEventListener("visibilitychange", resume);
+      disconnect();
     };
   }, [enabled]);
 

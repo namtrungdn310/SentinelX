@@ -72,9 +72,12 @@ async def get_system_readiness() -> JSONResponse:
 async def get_agent_bundle_metadata(request: Request) -> AgentBundleMetadataResponse:
     """Return metadata and SHA-256 checksum for the standalone Linux Agent release bundle."""
     bundle = resolve_latest_agent_bundle(_get_bundle_dir(request))
+    settings = getattr(request.app.state, "settings", None)
+    controller_url = getattr(settings, "agent_controller_url", None)
     if bundle is None:
-        return AgentBundleMetadataResponse(available=False)
+        return AgentBundleMetadataResponse(available=False, controller_url=controller_url)
     return AgentBundleMetadataResponse(
+        controller_url=controller_url,
         available=True,
         release=bundle.release,
         filename=bundle.filename,

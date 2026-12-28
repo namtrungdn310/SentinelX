@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
+  ChevronsUpDown, LogOut,
   ArrowLeftRight,
   ChevronRight,
   Box,
   LayoutDashboard,
-  Server,
   Settings2,
   ShieldAlert,
   Sliders,
@@ -15,21 +14,13 @@ import {
 } from "lucide-react";
 import { InfrastructureOverview } from "./components/InfrastructureOverview";
 import {
-  formatBytes,
-  formatDiskUsage,
-  formatPercent,
-  getNodeHardware,
-  healthLabels,
-  nodeHealth,
-  nodeHealthLabel,
-  validMetric,
+  nodeLabel,
+  nodeAddresses,
 } from "./presentation";
-import type { Health } from "./presentation";
+import type { ResourceHealth } from "./overview";
 import { Header } from "./components/Header";
-import { KPICards } from "./components/KPICards";
-import { NodeMatrix } from "./components/NodeMatrix";
-import type { HostTableState } from "./components/NodeMatrix";
-import { TelemetryChart } from "./components/TelemetryChart";
+import { activeBlocks, currentResources, resourceLabels, resourceStatuses } from "./overview";
+import { recentActivity } from "./events";
 import { LiveEventStream } from "./components/LiveEventStream";
 import { AddNodeModal } from "./components/AddNodeModal";
 import { IncidentsView } from "./components/IncidentsView";
@@ -45,7 +36,8 @@ import { LoadBalancerView } from "./components/LoadBalancerView";
 import { AuthView } from "./components/AuthView";
 import { authService, type User } from "./auth";
 import { useInfrastructure } from "./useInfrastructure";
-import type { Node, Project } from "./types";
+import { fetchProjectActivity } from "./api";
+import type { Incident, Node, RealtimeMessage } from "./types";
 
 const STORAGE_KEY_SELECTED_PROJECT = "sentinelx_selected_project_id";
 
@@ -57,9 +49,17 @@ const getSavedProjectId = (): string | null => {
   }
 };
 
-const views = ["projects", "overview", "hosts", "load-balancer", "metrics", "events", "incidents", "defense", "policies", "settings"];
+function focusMachines() {
+  const panel = document.getElementById("overview-machines");
+  panel?.focus({ preventScroll: true });
+  panel?.scrollIntoView({ block: "start" });
+}
+
+const views = ["projects", "overview", "load-balancer", "events", "incidents", "defense", "policies", "settings"];
+const isLegacyOverview = () => ["#hosts", "#metrics"].includes(window.location.hash);
 const currentView = () => {
   const hash = window.location.hash.slice(1);
+  if (isLegacyOverview()) return "overview";
   if (views.includes(hash)) {
     return hash;
   }
@@ -67,6 +67,27 @@ const currentView = () => {
 };
 
 export function App() {
+  const [drawer, setDrawer] = useState(false);
+  const [inspection, setInspection] = useState<Incident | null>(null);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!drawer) return;
+    closeButton.current?.focus();
+    const close = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setDrawer(false);
+    };
+    const trigger = menuButton.current;
+    const desktop = window.matchMedia("(min-width: 901px)");
+    const closeOnDesktop = () => { if (desktop.matches) setDrawer(false); };
+    desktop.addEventListener("change", closeOnDesktop);
+    window.addEventListener("keydown", close);
+    return () => {
+      desktop.removeEventListener("change", closeOnDesktop);
+      window.removeEventListener("keydown", close);
+      trigger?.focus();
+    };
+  }, [drawer]);
   const {
     projects,
     nodes,
@@ -75,6 +96,7 @@ export function App() {
     notableEvents,
     isRefreshing,
     connectionError,
+    unavailable,
     chartRequest,
     isConnected,
     latencyMs,
@@ -86,7 +108,7 @@ export function App() {
     updateNode,
     deleteNode,
     incidents,
-    incidentRevision,
+    incidentRevision, policyRevision, settingsRevision, lbRevision,
     defenseActions,
     syncProjectIncidents,
     syncProjectDefenseActions,
@@ -100,7 +122,7 @@ export function App() {
   );
   const selectedProject =
     projects.find((project) => project.id === selectedProjectId) ?? null;
-  const effectiveSelectedProjectId = selectedProject?.id ?? null;
+  const effectiveSelectedProjectId = selectedProject ? selectedProjectId : null;
   const projectIncidents = useMemo(
     () =>
       incidents.filter(
@@ -122,19 +144,18 @@ export function App() {
     },
     [syncProjectIncidents, effectiveSelectedProjectId],
   );
+  const [overviewTime, setOverviewTime] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setOverviewTime(Date.now()), 5000);
+    return () => window.clearInterval(timer);
+  }, []);
   const activeBlocksCount = useMemo(() => {
-    const projectNodeIds = new Set(
-      nodes
-        .filter((node) => !effectiveSelectedProjectId || node.project_id === effectiveSelectedProjectId)
-        .map((node) => node.id),
-    );
-    return defenseActions.filter(
-      (a) =>
-        projectNodeIds.has(a.node_id) &&
-        a.status === "APPLIED" &&
-        a.action_type === "BLOCK_IP_NFTABLES",
-    ).length;
-  }, [defenseActions, nodes, effectiveSelectedProjectId]);
+    const projectNodeIds = new Set(nodes
+      .filter(n => !effectiveSelectedProjectId || n.project_id === effectiveSelectedProjectId)
+      .map(n => n.id));
+    return new Set(activeBlocks(defenseActions, overviewTime)
+      .filter(a => projectNodeIds.has(a.node_id)).map(a => a.target_ip)).size;
+  }, [defenseActions, nodes, effectiveSelectedProjectId, overviewTime]);
   const handleDefenseActionsSynced = useCallback(
     (items: typeof defenseActions) => {
       const ids = nodes
@@ -144,19 +165,16 @@ export function App() {
     },
     [nodes, effectiveSelectedProjectId, syncProjectDefenseActions],
   );
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() => nodes[0]?.id ?? null);
   const [isAddNodeOpen, setIsAddNodeOpen] = useState(false);
   const [isAddProjectOpen, setIsAddProjectOpen] = useState(false);
   const [editingModal, setEditingModal] = useState<{
-    project: Project;
+    projectId: string;
     mode: "lb" | "project";
   } | null>(null);
   const [detailNodeId, setDetailNodeId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [sampleLimit, setSampleLimit] = useState(30);
   const [activeView, setActiveView] = useState(currentView);
-  const [statusFacet, setStatusFacet] = useState<"all" | Health>("all");
-  const [tableState, setTableState] = useState<HostTableState>({ view: "table", sort: null });
+  const [statusFacet, setStatusFacet] = useState<"all" | ResourceHealth>("all");
   const [currentUser, setCurrentUser] = useState<User | null>(() => authService.getCurrentUser());
   const effectiveView = !effectiveSelectedProjectId
     ? "projects"
@@ -165,6 +183,31 @@ export function App() {
       : activeView;
   const mainRef = useRef<HTMLElement>(null);
   const previousView = useRef(activeView);
+  const pendingMachines = useRef(false);
+  const [activityHistory, setActivityHistory] = useState<{
+    projectId: string;
+    items: RealtimeMessage[];
+    failed: boolean;
+  } | null>(null);
+  const activityProject = currentUser && effectiveView === "overview"
+    ? effectiveSelectedProjectId : null;
+
+  useEffect(() => {
+    if (!activityProject || isRefreshing) return;
+    let active = true;
+    fetchProjectActivity(activityProject).then(
+      items => {
+        if (active) setActivityHistory({ projectId: activityProject, items, failed: false });
+      },
+      () => {
+        if (active) setActivityHistory(previous => ({
+          projectId: activityProject, failed: true,
+          items: previous?.projectId === activityProject ? previous.items : [],
+        }));
+      },
+    );
+    return () => { active = false; };
+  }, [activityProject, isRefreshing]);
 
   useEffect(() => {
     try {
@@ -180,9 +223,14 @@ export function App() {
 
   useEffect(() => {
     const onHash = () => {
+      if (isLegacyOverview()) {
+        window.history.replaceState(window.history.state, "", "#overview");
+      }
+      if (currentView() !== "incidents") setInspection(null);
       setActiveView(currentView());
       window.scrollTo({ top: 0, left: 0, behavior: "instant" });
     };
+    if (isLegacyOverview()) onHash();
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
@@ -192,20 +240,22 @@ export function App() {
       mainRef.current?.focus({ preventScroll: true });
       previousView.current = effectiveView;
     }
+    if (pendingMachines.current && effectiveView === "overview") {
+      pendingMachines.current = false;
+      focusMachines();
+    }
   }, [effectiveView]);
 
   useEffect(() => {
     const viewTitles: Record<string, string> = {
       projects: "Dự án hạ tầng",
       overview: "Tổng quan hạ tầng",
-      hosts: "Ma trận máy chủ",
       "load-balancer": "Cân bằng tải",
-      metrics: "Chỉ số đo lường",
       events: "Nhật ký sự kiện",
-      incidents: "Sự cố an ninh",
-      defense: "Tường lửa nftables",
+      incidents: "Sự cố",
+      defense: "Tường lửa",
       policies: "Chính sách bảo vệ",
-      settings: "Thiết lập cấu hình",
+      settings: "Cài đặt giám sát",
     };
     const subtitle =
       viewTitles[effectiveView] || "Giám sát hạ tầng & bảo vệ tự động";
@@ -216,13 +266,27 @@ export function App() {
     setActiveView(view);
     window.scrollTo({ top: 0, left: 0, behavior: "instant" });
   };
-  const handleSelectNode = (node: Node) => {
-    setSelectedNodeId(node.id);
-    navigate("metrics");
+  const resetHostFilters = () => {
+    setSearchQuery("");
+    setStatusFacet("all");
+  };
+  const showMachines = () => {
+    if (effectiveView === "overview") {
+      requestAnimationFrame(focusMachines);
+      return;
+    }
+    pendingMachines.current = true;
+    window.history.pushState(null, "", "#overview");
+    setInspection(null);
+    setActiveView("overview");
+  };
+  const showAllMachines = () => {
+    resetHostFilters();
+    showMachines();
   };
   const handleNodeCreated = (node: Node) => {
+    resetHostFilters();
     addNode(node);
-    setSelectedNodeId(node.id);
   };
   const projectNodes = nodes.filter(
     (node) => !effectiveSelectedProjectId || node.project_id === effectiveSelectedProjectId,
@@ -237,62 +301,47 @@ export function App() {
         (p.description && p.description.toLowerCase().includes(query)),
     );
   }, [projects, searchQuery]);
-  const counts: Record<Health, number> = {
+  const counts: Record<ResourceHealth, number> = {
     ok: 0,
     warn: 0,
+    recovering: 0,
     crit: 0,
     unenrolled: 0,
     unknown: 0,
   };
-  projectNodes.forEach((node) => counts[nodeHealth(node)]++);
-  const displayedNodes = projectNodes.filter((node) => {
-    if (statusFacet !== "all" && nodeHealth(node) !== statusFacet) return false;
+  const liveNodes = projectNodes.map(node => currentResources(node, histories, overviewTime));
+  const statuses = resourceStatuses(liveNodes, histories, overviewTime, projectIncidents, defenseActions);
+  statuses.forEach(({ health }) => counts[health]++);
+  const displayedNodes = liveNodes.filter((node) => {
+    if (statusFacet !== "all" && statuses.get(node.id)?.health !== statusFacet) return false;
     const query = searchQuery.trim().toLowerCase();
     if (query.startsWith("host:"))
-      return node.hostname.toLowerCase().includes(query.slice(5).trim());
+      return [node.hostname, nodeLabel(node)].some(name => name.toLowerCase().includes(query.slice(5).trim()));
     if (query.startsWith("ip:"))
-      return node.ip_address.toLowerCase().includes(query.slice(3).trim());
+      return [node.ip_address, ...nodeAddresses(node)].some(ip => ip.toLowerCase().includes(query.slice(3).trim()));
     return (
       !query ||
-      [node.hostname, node.ip_address, node.status].some((value) =>
+      [nodeLabel(node), node.hostname, node.ip_address, ...nodeAddresses(node), node.status].some((value) =>
         value.toLowerCase().includes(query),
       )
     );
   });
-  const selectedNode =
-    projectNodes.find((node) => node.id === selectedNodeId) ??
-    projectNodes[0] ??
-    null;
-  const nodeId = selectedNode?.id;
-  const visibleNode = selectedNode;
-  const detailNode = nodes.find((node) => node.id === detailNodeId) ?? null;
-  useEffect(() => {
-    if (effectiveView === "metrics" && nodeId)
-      void loadHistory(nodeId, sampleLimit);
-  }, [effectiveView, nodeId, sampleLimit, loadHistory]);
-  const telemetrySamples = nodeId ? (histories[nodeId] ?? []) : [];
-  const isLoadingChart = Boolean(
-    chartRequest && nodeId && chartRequest.nodeId === nodeId && chartRequest.loading,
-  );
+  const detailNode = liveNodes.find(node => node.id === detailNodeId) ?? null;
   const isLoading = isRefreshing && nodes.length === 0;
   const filtered = Boolean(
     searchQuery ||
     statusFacet !== "all",
   );
   const pageHeadings: Record<string, string> = {
-    projects: "Dự án hạ tầng",
     overview: "Tổng quan hạ tầng",
-    hosts: "Danh sách máy chủ",
     "load-balancer": "Cân bằng tải",
-    metrics: "Mẫu dữ liệu tài nguyên",
-    events: "Nhật ký hệ thống",
-    incidents: "Sự cố an ninh",
-    defense: "Tường lửa nftables",
+    events: "Nhật ký sự kiện",
+    incidents: "Sự cố",
+    defense: "Tường lửa",
     policies: "Chính sách bảo vệ",
-    settings: "Thiết lập cấu hình",
+    settings: "Cài đặt giám sát",
   };
   const openDetail = (node: Node) => {
-    setSelectedNodeId(node.id);
     setDetailNodeId(node.id);
   };
   const matchesEventScope = (event: (typeof events)[number]) => {
@@ -306,9 +355,10 @@ export function App() {
     }
     return false;
   };
-  const selectedEvents = events.filter(matchesEventScope);
-  const recentEvents = notableEvents.filter(matchesEventScope);
-  const statusFilter = (effectiveView === "overview" || effectiveView === "hosts") && (
+  const savedActivity = activityHistory?.projectId === activityProject ? activityHistory : null;
+  const recentEvents = recentActivity(notableEvents, savedActivity?.items ?? []).filter(matchesEventScope);
+
+  const statusFilter = (
     <div className="scope-filters">
       <select
         aria-label="Lọc trạng thái"
@@ -316,16 +366,13 @@ export function App() {
         onChange={(event) => setStatusFacet(event.target.value as typeof statusFacet)}
       >
         <option value="all">Tất cả trạng thái</option>
-        {Object.entries(healthLabels).map(([health, label]) => (
-          <option key={health} value={health}>{label} ({counts[health as Health]})</option>
+        {Object.entries(resourceLabels).map(([health, label]) => (
+          <option key={health} value={health}>{health === "unknown" ? "Thiếu mẫu mới" : label} ({counts[health as ResourceHealth]})</option>
         ))}
       </select>
       {filtered && (
-        <button className="clear-filters" onClick={() => {
-          setSearchQuery("");
-          setStatusFacet("all");
-        }}>
-          <X size={12} /> Xóa bộ lọc
+        <button className="clear-filters" onClick={resetHostFilters}>
+          <X size={12} aria-hidden="true" /> <span>Xóa bộ lọc</span>
         </button>
       )}
     </div>
@@ -348,7 +395,10 @@ export function App() {
       >
         Đi đến nội dung
       </a>
-      <aside className="app-sidebar">
+      {drawer && <button className="drawer-shade" aria-label="Đóng trình đơn" onClick={() => setDrawer(false)} />}
+      <aside className={"app-sidebar" + (drawer ? " is-open" : "")} id="navigation"
+        onClick={event => { if ((event.target as HTMLElement).closest("a,button")) setDrawer(false); }}>
+        <button ref={closeButton} className="tool menu-close" aria-label="Đóng điều hướng" onClick={() => setDrawer(false)}><X size={18}/></button>
         <a
           className="brand"
           href={effectiveSelectedProjectId ? "#overview" : "#projects"}
@@ -367,39 +417,22 @@ export function App() {
             Sentinel<span className="brand-x">X</span>
           </span>
         </a>
-        <div className="project-context-card">
-          <span className="project-context-badge">
-            {selectedProject ? "DỰ ÁN HIỆN TẠI" : "NGỮ CẢNH"}
-          </span>
-          <strong className="project-context-name">
-            {selectedProject ? selectedProject.name : "Chưa chọn dự án"}
-          </strong>
-          {selectedProject ? (
-            <button
-              type="button"
-              className="project-switch-btn"
-              onClick={() => {
-                setSelectedProjectId(null);
-                setSearchQuery("");
-                navigate("projects");
-              }}
-            >
-              ⇄ Đổi dự án
-            </button>
-          ) : (
-            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              Chọn 1 dự án để tiếp tục
-            </span>
-          )}
-        </div>
+        {selectedProject && <button className="workspace-picker" title="Đổi dự án"
+          onClick={() => {
+            setSelectedProjectId(null);
+            setStatusFacet("all");
+            setSearchQuery("");
+            navigate("projects");
+          }}>
+          <span>{selectedProject.name}</span><ChevronsUpDown size={16}/>
+        </button>}
         <div className="sidebar-scroll">
         {selectedProject ? (
           <>
-            <span className="nav-label">GIÁM SÁT HẠ TẦNG</span>
+            <span className="nav-label">HẠ TẦNG</span>
             <nav aria-label="Điều hướng chính">
               {[
                 { id: "overview", label: "Tổng quan", Icon: LayoutDashboard },
-                { id: "hosts", label: "Máy chủ", Icon: Server, count: projectNodes.length },
                 {
                   id: "load-balancer",
                   label: "Cân bằng tải",
@@ -408,9 +441,8 @@ export function App() {
                     ? projectNodes.filter((n) => n.lb_role === "lb_backend").length
                     : undefined,
                 },
-                { id: "metrics", label: "Mẫu dữ liệu", Icon: Activity },
                 { id: "events", label: "Nhật ký sự kiện", Icon: Terminal },
-                { id: "settings", label: "Thiết lập cấu hình", Icon: Settings2 },
+
               ].map(({ id, label, Icon, count }) => (
                 <a
                   key={id}
@@ -428,11 +460,11 @@ export function App() {
                 </a>
               ))}
             </nav>
-            <span className="nav-label nav-label-section">BẢO MẬT & TƯỜNG LỬA</span>
+            <span className="nav-label nav-label-section">BẢO VỆ</span>
             <nav aria-label="Điều hướng bảo mật và tường lửa">
               {[
-                { id: "incidents", label: "Sự cố an ninh", Icon: ShieldAlert, count: activeIncidentsCount, tone: "crit" },
-                { id: "defense", label: "Tường lửa nftables", Icon: Flame, count: activeBlocksCount, tone: "danger" },
+                { id: "incidents", label: "Sự cố", Icon: ShieldAlert, count: activeIncidentsCount, tone: "crit" },
+                { id: "defense", label: "Tường lửa", Icon: Flame, count: activeBlocksCount, tone: "danger" },
                 { id: "policies", label: "Chính sách bảo vệ", Icon: Sliders },
               ].map(({ id, label, Icon, count, tone }) => (
                 <a
@@ -472,6 +504,10 @@ export function App() {
         )}
         </div>
 
+        {selectedProject && <a className={"nav-item preferences-link" + (effectiveView === "settings" ? " active" : "")}
+          href="#settings" aria-current={effectiveView === "settings" ? "page" : undefined}>
+          <Settings2 size={18}/><span>Cài đặt</span>
+        </a>}
         {currentUser && (
           <div className="sidebar-user-footer">
             <div className="sidebar-user-profile">
@@ -493,25 +529,30 @@ export function App() {
               title="Đăng xuất khỏi hệ thống"
               onClick={() => {
                 authService.logout();
+                setInspection(null);
                 setCurrentUser(null);
                 setSelectedProjectId(null);
               }}
             >
-              Đăng xuất
+              <LogOut size={16}/><span className="sr-only">Đăng xuất</span>
             </button>
           </div>
         )}
       </aside>
-      <div className="app-workspace">
+      <div className="app-workspace" inert={drawer}>
         <Header
+          hideSearch={["events", "incidents", "defense", "policies", "settings"].includes(effectiveView)}
+          projectName={selectedProject?.name}
+          page={effectiveView === "projects" || effectiveView === "overview" ? undefined : pageHeadings[effectiveView]}
+          menuButton={menuButton}
+          expanded={drawer}
+          onMenu={() => setDrawer(true)}
           selectedProject={effectiveSelectedProjectId}
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
-          onSearchSubmit={() => navigate("hosts")}
+          onSearchSubmit={showMachines}
           isConnected={isConnected}
           latencyMs={latencyMs}
-          onRefresh={loadData}
-          isRefreshing={isRefreshing}
         />
         <main
           ref={mainRef}
@@ -535,213 +576,82 @@ export function App() {
           {effectiveView === "projects" ? (
             <ProjectsView
               projects={displayedProjects}
+              nodes={nodes}
               onSelectProject={(projectId) => {
                 setSelectedProjectId(projectId);
                 setSearchQuery("");
                 navigate("overview");
               }}
               onOpenCreateModal={() => setIsAddProjectOpen(true)}
-              onEditProject={(proj) => setEditingModal({ project: proj, mode: "project" })}
+              onEditProject={(proj) => setEditingModal({ projectId: proj.id, mode: "project" })}
             />
           ) : (
             <>
-              <h1 className="sr-only">{pageHeadings[effectiveView]}</h1>
-              {(effectiveView === "overview" || effectiveView === "hosts") && (
-                <div className="page-heading">
-                  {statusFilter}
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => setIsAddNodeOpen(true)}
-                  >
-                    + Thêm máy chủ
-                  </button>
-                </div>
-              )}
+              {effectiveView !== "incidents" && effectiveView !== "defense" && <div className="page-heading">
+                <h1>{pageHeadings[effectiveView]}</h1>
+              </div>}
 
           {effectiveView === "overview" && (
-            <>
-              <KPICards
+            <InfrastructureOverview
+                lbRevision={lbRevision}
+                filters={statusFilter}
+                onAddNode={() => setIsAddNodeOpen(true)}
+                unavailable={unavailable}
+                events={recentEvents}
+                activityState={!savedActivity ? "loading" : savedActivity.failed ? "error" : "ready"}
+                isConnected={isConnected}
+                onEvents={() => navigate("events")}
+                onInspectIncident={item => { setInspection(item); navigate("incidents"); }}
+                key={JSON.stringify([selectedProjectId, selectedProject?.load_balancer?.enabled])}
                 nodes={projectNodes}
+                filtered={displayedNodes}
+                statuses={statuses}
+                histories={histories}
                 incidents={projectIncidents}
-                activeProject={selectedProject}
+                now={overviewTime}
+                blockedIps={activeBlocksCount}
+                actions={defenseActions}
+                project={selectedProject}
                 isLoading={isLoading}
                 onOpenLoadBalancer={() => navigate("load-balancer")}
-              />
-              <InfrastructureOverview
-                nodes={projectNodes}
-                onStatusSelect={(status) => {
-                  setStatusFacet(status);
-                  navigate("hosts");
-                }}
-                onInspectNode={handleSelectNode}
+                onIncidents={() => navigate("incidents")}
+                onDefense={() => navigate("defense")}
                 onOpenDetail={openDetail}
-                onViewHosts={() => navigate("hosts")}
-              />
-              <LiveEventStream
-                key={JSON.stringify([
-                  selectedProjectId,
-                  statusFacet,
-                  searchQuery,
-                ])}
-                events={recentEvents}
-                nodes={nodes}
-                isConnected={isConnected}
-                preview
-                onOpenAll={() => navigate("events")}
-              />
-            </>
-          )}
-          {effectiveView === "hosts" && (
-            <NodeMatrix
-              projects={projects}
-              nodes={displayedNodes}
-              selectedNodeId={selectedNode?.id || null}
-              onSelectNode={(node) => setSelectedNodeId(node.id)}
-              isLoading={isLoading}
-              onOpenDetail={openDetail}
-              state={tableState}
-              onStateChange={setTableState}
+                onViewHosts={showAllMachines}
             />
           )}
           {effectiveView === "load-balancer" && selectedProject && (
             <LoadBalancerView
+              lbRevision={lbRevision}
               key={selectedProject.id}
               project={selectedProject}
               projectNodes={projectNodes}
               onOpenConfig={() =>
-                setEditingModal({ project: selectedProject, mode: "lb" })
+                setEditingModal({ projectId: selectedProject.id, mode: "lb" })
               }
-              onGoToHosts={() => navigate("hosts")}
+              onGoToHosts={showAllMachines}
               onUpdateProjectLB={updateProject}
               onUpdateNode={updateNode}
               onNotify={pushSecurityToast}
             />
           )}
-          {effectiveView === "metrics" && (
-            <div className="telemetry-detail">
-              <div className="telemetry-host-toolbar">
-                <select
-                  id="telemetry-host"
-                  value={nodeId ?? ""}
-                  onChange={(event) => setSelectedNodeId(event.target.value)}
-                  disabled={!projectNodes.length}
-                  aria-label="Chọn máy chủ phân tích"
-                >
-                  {!projectNodes.length && (
-                    <option value="">Không có máy chủ phù hợp</option>
-                  )}
-                  {projectNodes.map((node) => (
-                    <option key={node.id} value={node.id}>
-                      {node.hostname} · {node.ip_address}
-                    </option>
-                  ))}
-                </select>
-                {selectedNode && (
-                  <span className={`status-badge ${nodeHealth(selectedNode)}`}>
-                    <i />
-                    {nodeHealthLabel(selectedNode)}
-                  </span>
-                )}
-                {selectedNode && (
-                  <button
-                    className="text-button"
-                    onClick={() => openDetail(selectedNode)}
-                  >
-                    Chi tiết máy chủ <ChevronRight size={14} />
-                  </button>
-                )}
-              </div>
-              <div className="telemetry-wrap">
-                <div className="telemetry-controls">
-                  <h2>
-                    Lịch sử CPU &amp; RAM <span className="panel-unit">%</span>
-                  </h2>
-                  <div className="telemetry-controls-right" style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                    <select
-                      aria-label="Số mẫu dữ liệu"
-                      value={sampleLimit}
-                      onChange={(event) =>
-                        setSampleLimit(Number(event.target.value))
-                      }
-                    >
-                      {[30, 60, 120].map((count) => (
-                        <option key={count} value={count}>
-                          {count} mẫu gần nhất
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-                <TelemetryChart
-                  key={nodeId}
-                  selectedNode={visibleNode}
-                  samples={telemetrySamples.slice(-sampleLimit)}
-                  isLoading={isLoadingChart}
-                  error={
-                    chartRequest && nodeId && chartRequest.nodeId === nodeId
-                      ? chartRequest.error
-                      : null
-                  }
-                  onRetry={() =>
-                    nodeId && void loadHistory(nodeId, sampleLimit)
-                  }
-                />
-              </div>
-              {selectedNode && (
-                <section
-                  className="telemetry-snapshot"
-                  aria-label="Mẫu tài nguyên máy chủ gần nhất"
-                >
-                  <article className="panel">
-                    <span>Ổ đĩa sử dụng</span>
-                    <strong>
-                      {formatPercent(selectedNode.latestDisk)}
-                    </strong>
-                    {validMetric(selectedNode.latestDisk) ? (
-                      <small>
-                        ({formatDiskUsage(selectedNode.latestDisk, getNodeHardware(selectedNode).totalDiskBytes)})
-                      </small>
-                    ) : (
-                      <small>Không có dữ liệu ổ đĩa</small>
-                    )}
-                  </article>
-                  <article className="panel">
-                    <span>RX giữa hai lần đo</span>
-                    <strong>
-                      {selectedNode.latestRxBytes === undefined
-                        ? "—"
-                        : formatBytes(selectedNode.latestRxBytes)}
-                    </strong>
-                  </article>
-                  <article className="panel">
-                    <span>TX giữa hai lần đo</span>
-                    <strong>
-                      {selectedNode.latestTxBytes === undefined
-                        ? "—"
-                        : formatBytes(selectedNode.latestTxBytes)}
-                    </strong>
-                  </article>
-                </section>
-              )}
-            </div>
-          )}
-          {effectiveView === "events" && (
+          {effectiveView === "events" && effectiveSelectedProjectId && (
             <LiveEventStream
-              key={JSON.stringify([
-                selectedProjectId,
-                statusFacet,
-                searchQuery,
-              ])}
-              events={selectedEvents}
-              nodes={nodes}
+              key={selectedProjectId}
+              projectId={effectiveSelectedProjectId}
+              events={events}
+              nodes={projectNodes}
+              onNode={openDetail}
+              onIncident={item => { setInspection(item); navigate("incidents"); }}
               isConnected={isConnected}
             />
           )}
           {effectiveView === "incidents" && (
             <IncidentsView
+              key={effectiveSelectedProjectId}
+              initialIncident={inspection?.project_id === effectiveSelectedProjectId ? inspection : null}
               selectedProjectId={effectiveSelectedProjectId}
-              nodes={nodes}
+              nodes={projectNodes}
               incidentRevision={incidentRevision}
               onIncidentsSynced={handleIncidentsSynced}
               onNotify={pushSecurityToast}
@@ -749,15 +659,21 @@ export function App() {
           )}
           {effectiveView === "defense" && (
             <DefenseView
+              key={effectiveSelectedProjectId}
+              policyRevision={policyRevision}
               selectedProjectId={effectiveSelectedProjectId}
               nodes={projectNodes}
               defenseRevision={incidentRevision}
+              onIncident={item => { setInspection(item); navigate("incidents"); }}
               onActionsSynced={handleDefenseActionsSynced}
               onNotify={pushSecurityToast}
             />
           )}
           {effectiveView === "policies" && (
             <PoliciesView
+              nodes={projectNodes}
+              key={effectiveSelectedProjectId}
+              policyRevision={policyRevision}
               selectedProjectId={effectiveSelectedProjectId}
               projects={projects}
               onNotify={pushSecurityToast}
@@ -765,6 +681,8 @@ export function App() {
           )}
           {effectiveView === "settings" && (
             <SettingsView
+              key={effectiveSelectedProjectId}
+              settingsRevision={settingsRevision}
               selectedProjectId={effectiveSelectedProjectId}
               projects={projects}
               nodes={nodes}
@@ -782,6 +700,7 @@ export function App() {
         selectedProjectId={effectiveSelectedProjectId}
         isOpen={isAddNodeOpen}
         onClose={() => setIsAddNodeOpen(false)}
+        nodes={nodes}
         onNodeCreated={handleNodeCreated}
       />
       <AddProjectModal
@@ -797,9 +716,10 @@ export function App() {
         }}
       />
       <ProjectLBConfigModal
-        key={editingModal ? `${editingModal.mode}:${editingModal.project.id}` : "edit-closed"}
+        key={editingModal ? `${editingModal.mode}:${editingModal.projectId}` : "edit-closed"}
         isOpen={Boolean(editingModal)}
-        project={editingModal?.project ?? null}
+        project={projects.find((p) => p.id === editingModal?.projectId) ?? null}
+        pathOverrides={projectNodes.filter((n) => n.lb_role === "lb_backend" && n.lb_health_path).length}
         mode={editingModal?.mode ?? "lb"}
         onClose={() => setEditingModal(null)}
         onSave={async (projectId, payload) => {
@@ -810,19 +730,16 @@ export function App() {
         <NodeDetailModal
           key={detailNode.id}
           node={detailNode}
+          resourceStatus={statuses.get(detailNode.id)}
+          samples={histories[detailNode.id] ?? []}
+          historyRequest={chartRequest?.nodeId === detailNode.id ? chartRequest : null}
+          loadHistory={loadHistory}
           isOpen={Boolean(detailNode)}
           onClose={() => setDetailNodeId(null)}
           onUpdateNode={updateNode}
           onDeleteNode={async (idToDelete) => {
             await deleteNode(idToDelete);
-            if (selectedNodeId === idToDelete) {
-              setSelectedNodeId(null);
-            }
             setDetailNodeId(null);
-          }}
-          onInspectMetrics={(node) => {
-            setDetailNodeId(null);
-            handleSelectNode(node);
           }}
         />
       )}

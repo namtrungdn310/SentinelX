@@ -11,6 +11,7 @@ from sentinelx_lb.config import BackendConfig
 class BackendHealthState(StrEnum):
     """Health lifecycle states of an upstream backend target."""
 
+    CHECKING = "checking"
     HEALTHY = "healthy"
     DEGRADED = "degraded"
     UNHEALTHY = "unhealthy"
@@ -77,6 +78,13 @@ class Backend:
         self.last_health_status_code = status_code
         self.last_health_error = None
 
+        # A brand-new target has no incident to recover from. After a failed
+        # first check it must follow the normal consecutive-success rule.
+        if self.health_state == BackendHealthState.CHECKING:
+            self.is_healthy = True
+            self.health_state = BackendHealthState.HEALTHY
+            return True
+
         # If recovering from unhealthy, transition state indicator
         if self.health_state == BackendHealthState.UNHEALTHY:
             self.health_state = BackendHealthState.RECOVERING
@@ -120,7 +128,9 @@ class Backend:
         self.last_health_status_code = status_code
         self.last_health_error = error_msg
 
-        if self.health_state == BackendHealthState.HEALTHY:
+        if not self.is_healthy:
+            self.health_state = BackendHealthState.UNHEALTHY
+        elif self.health_state == BackendHealthState.HEALTHY:
             self.health_state = BackendHealthState.DEGRADED
 
         if self.consecutive_failures >= failure_threshold:
@@ -197,7 +207,7 @@ class BackendPool:
                 return b
         return None
 
-    def sync_pool(self, configs: list[BackendConfig]) -> None:
+    def sync_pool(self, configs: list[BackendConfig], *, check_new: bool = False) -> None:
         """Hot-replace pool membership while preserving counters and health state."""
         existing_by_url = {b.url: b for b in self.backends}
         next_backends: list[Backend] = []
@@ -222,6 +232,10 @@ class BackendPool:
                         weight=cfg.weight,
                         health_path=cfg.health_path,
                         admin_enabled=cfg.admin_enabled is not False,
+                        is_healthy=not check_new,
+                        health_state=(
+                            BackendHealthState.CHECKING if check_new else BackendHealthState.HEALTHY
+                        ),
                     )
                 )
         self.backends = next_backends

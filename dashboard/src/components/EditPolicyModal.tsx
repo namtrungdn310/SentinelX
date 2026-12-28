@@ -1,3 +1,5 @@
+import { formatPolicyDuration } from "../presentation";
+import { condition, networkRule, recoveryRules } from "../policyRules";
 import { useId, useState } from "react";
 import { Check, ShieldAlert, Sliders, X } from "lucide-react";
 import type { DefensePolicy } from "../types";
@@ -9,15 +11,6 @@ interface Props {
   onClose: () => void;
   policy: DefensePolicy | null;
   onPolicyUpdated: (updated: DefensePolicy) => void;
-}
-
-function isNetworkEventType(eventType: string): boolean {
-  return /flood|scan|traffic/.test(eventType);
-}
-
-function resolveInitialAction(policy: DefensePolicy): string {
-  return isNetworkEventType(policy.event_type) && policy.action_type === "BLOCK_IP_NFTABLES"
-    ? "BLOCK_IP_NFTABLES" : "ALERT_ONLY";
 }
 
 export function EditPolicyModal({
@@ -48,19 +41,17 @@ function EditPolicyModalForm({
   onPolicyUpdated: (updated: DefensePolicy) => void;
 }) {
   const id = useId();
-  const networkPolicy = isNetworkEventType(policy.event_type);
-  const [actionType, setActionType] = useState(() => resolveInitialAction(policy));
-  const [cooldownSeconds, setCooldownSeconds] = useState(policy.cooldown_seconds);
-  const [blockDurationMinutes, setBlockDurationMinutes] = useState(() => {
-    const rawMins = Math.floor(policy.block_duration_seconds / 60);
-    return rawMins >= 1 && rawMins <= 1440 ? rawMins : 30;
-  });
+  const recovering = !!recoveryRules[policy.event_type];
+  const [cooldownSeconds, setCooldownSeconds] = useState(
+    recovering ? Math.max(30, policy.cooldown_seconds) : policy.cooldown_seconds,
+  );
+  const [duration,setDuration] = useState(policy.block_duration_seconds || 300);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const needsBlockDuration = actionType === "BLOCK_IP_NFTABLES";
+  const needsBlockDuration = networkRule(policy.event_type);
   const blockDurationOptions = Array.from(
-    new Set([5, 10, 15, 30, 60, 360, 1440, blockDurationMinutes]),
+    new Set([300,600,900,1800,3600,21600,86400,duration]),
   ).sort((a, b) => a - b);
   const cooldownOptions = Array.from(
     new Set([30, 60, 120, 300, 600, cooldownSeconds]),
@@ -71,22 +62,10 @@ function EditPolicyModalForm({
     setLoading(true);
     setError(null);
 
-    const boundedDurationSeconds = needsBlockDuration
-      ? Math.max(60, Math.min(86400, blockDurationMinutes * 60))
-      : 0;
-    const nextTargetParams: Record<string, unknown> = {
-      ...(policy.target_params ?? {}),
-    };
-    delete nextTargetParams.service_name;
-    delete nextTargetParams.target;
-
     const updatePayload = {
-      name: policy.name,
-      action_type: actionType,
-      target_params: nextTargetParams,
-      cooldown_seconds: cooldownSeconds,
-      block_duration_seconds: boundedDurationSeconds,
-      is_auto_execute: true,
+      ...(cooldownSeconds !== policy.cooldown_seconds && { cooldown_seconds: cooldownSeconds }),
+      ...(needsBlockDuration && duration !== policy.block_duration_seconds &&
+        { block_duration_seconds: duration }),
     };
 
     try {
@@ -131,21 +110,8 @@ function EditPolicyModalForm({
           <div className="form-group">
             <label>Sự kiện kích hoạt</label>
             <div style={{ padding: "8px 12px", background: "var(--bg-subtle)", borderRadius: "var(--radius-xs)" }}>
-              <code className="font-mono text-muted" style={{ fontSize: 13 }}>{policy.event_type}</code>
+              {condition(policy.event_type)}
             </div>
-          </div>
-
-          <div className="form-group">
-            <label htmlFor={`${id}-action`}>Hành động</label>
-            <select id={`${id}-action`} value={actionType} onChange={(e) => setActionType(e.target.value)} disabled={loading}>
-              <option value="ALERT_ONLY">Chỉ ghi nhận cảnh báo</option>
-              {networkPolicy && <option value="BLOCK_IP_NFTABLES">Chặn IP bằng nftables</option>}
-            </select>
-            <small className="field-hint">
-              {networkPolicy
-                ? "Lệnh chặn đi qua kiểm tra an toàn của Controller và Agent."
-                : "Tài nguyên chỉ cảnh báo. Restart dịch vụ và xóa cache chưa được hỗ trợ trong cấu hình quyền service hiện tại."}
-            </small>
           </div>
 
           {needsBlockDuration && (
@@ -153,18 +119,12 @@ function EditPolicyModalForm({
               <label htmlFor={`${id}-duration`}>Thời gian chặn IP</label>
               <select
                 id={`${id}-duration`}
-                value={blockDurationMinutes}
-                onChange={(e) => setBlockDurationMinutes(Number(e.target.value))}
+                value={duration}
+                onChange={(e) => setDuration(Number(e.target.value))}
                 disabled={loading}
               >
-                {blockDurationOptions.map((mins) => (
-                  <option key={mins} value={mins}>
-                    {mins >= 60 && mins % 60 === 0
-                      ? mins === 1440
-                        ? "24 giờ (tối đa)"
-                        : `${mins / 60} giờ`
-                      : `${mins} phút`}
-                  </option>
+                {blockDurationOptions.map(seconds => (
+                  <option key={seconds} value={seconds}>{formatPolicyDuration(seconds)}</option>
                 ))}
               </select>
             </div>
@@ -187,7 +147,7 @@ function EditPolicyModalForm({
               ))}
             </select>
             <small className="field-hint">
-              Khoảng thời gian nghỉ tối thiểu trước khi cho phép kích hoạt lại để tránh lặp lệnh dồn dập.
+              Thời gian tối thiểu giữa hai lần xử lý cùng một sự cố trên một máy chủ.
             </small>
           </div>
         </div>

@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
 import pytest
@@ -24,7 +24,7 @@ from sentinelx_agent.network.aggregation import PacketObservation, SlidingWindow
 from sentinelx_agent.network.capture import decode_packet
 from sentinelx_common.contracts.agents import HeartbeatResponse
 from sentinelx_common.contracts.network import NetworkBatchRequest, NetworkWindow
-from sentinelx_common.contracts.telemetry import MetricBatchResponse
+from sentinelx_common.contracts.telemetry import MetricBatchResponse, MetricSample
 
 NOW = datetime(2026, 11, 4, tzinfo=UTC)
 NODE = "11111111-2222-3333-4444-555555555555"
@@ -164,10 +164,25 @@ async def test_failed_capture_keeps_heartbeat_and_resource_telemetry_running(
     )
     stop = asyncio.Event()
     client = AsyncMock(spec=ControllerClient)
-    client.send_heartbeat.return_value = HeartbeatResponse(received_at=NOW, next_interval_seconds=1)
+    collector = MagicMock()
+    collector.collect.return_value = MetricSample(
+        observed_at=NOW, cpu_percent=5, memory_percent=20
+    )
+    heartbeat = asyncio.Event()
+    telemetry = asyncio.Event()
+
+    def on_heartbeat(request: object) -> HeartbeatResponse:
+        heartbeat.set()
+        if telemetry.is_set():
+            stop.set()
+        return HeartbeatResponse(received_at=NOW, next_interval_seconds=1)
+
+    client.send_heartbeat.side_effect = on_heartbeat
 
     def metrics(request: object) -> MetricBatchResponse:
-        stop.set()
+        telemetry.set()
+        if heartbeat.is_set():
+            stop.set()
         return MetricBatchResponse(processed_count=1, received_at=NOW)
 
     client.send_metrics.side_effect = metrics
@@ -176,7 +191,8 @@ async def test_failed_capture_keeps_heartbeat_and_resource_telemetry_running(
         raise PermissionError("private details must not appear")
 
     monkeypatch.setattr("sentinelx_agent.network.capture.PacketCapture.start", fail)
-    await asyncio.wait_for(AgentDaemon(settings, client=client).run(stop), timeout=3)
+    daemon = AgentDaemon(settings, client=client, collector=collector)
+    await asyncio.wait_for(daemon.run(stop), timeout=3)
     client.send_heartbeat.assert_awaited()
     client.send_metrics.assert_awaited()
     client.send_network.assert_not_awaited()

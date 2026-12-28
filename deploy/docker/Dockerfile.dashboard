@@ -4,6 +4,7 @@ WORKDIR /app/dashboard
 COPY dashboard/package.json dashboard/package-lock.json ./
 RUN npm ci
 COPY dashboard/ ./
+ARG VITE_PROTECTED_ADDRESS_LABELS
 RUN npm run build
 
 FROM nginx:1.27-alpine

@@ -84,9 +84,9 @@ function SecurityToastItem({
               }}
             >
               <span>
-                {isDefense
+                {toast.targetView === "defense"
                   ? "Xem bảng tường lửa"
-                  : isSettings
+                  : toast.targetView === "settings"
                     ? "Mở thiết lập cấu hình"
                     : "Xem chi tiết sự cố"}
               </span>

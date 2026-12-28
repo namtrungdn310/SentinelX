@@ -4,7 +4,7 @@ import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sentinelx_common.contracts.defense import DefenseActionStatus
@@ -48,18 +48,47 @@ class DefenseRepository:
             )
         ).scalar_one_or_none()
 
+    async def remove_firewall_history(
+        self, node_ids: list[uuid.UUID], ids: set[uuid.UUID]
+    ) -> int:
+        action = DefenseActionModel
+        # A block remains protected even past its TTL until recovery confirms removal.
+        result = await self._session.execute(
+            update(action)
+            .where(
+                action.id.in_(ids),
+                action.node_id.in_(node_ids),
+                action.history_removed_at.is_(None),
+                action.action_type.in_(("BLOCK_IP_NFTABLES", "UNBLOCK_IP_NFTABLES", "RATE_LIMIT")),
+                or_(
+                    action.status.in_(
+                        ("FAILED", "REVERTED", "SIMULATED", "SKIPPED", "EXPIRED", "CANCELLED")
+                    ),
+                    and_(action.action_type == "UNBLOCK_IP_NFTABLES", action.status == "APPLIED"),
+                ),
+            )
+            .values(history_removed_at=datetime.now(UTC))
+            .returning(action.id)
+        )
+        return len(result.all())
+
     async def list_actions(
         self,
         node_id: uuid.UUID | None = None,
         node_ids: list[uuid.UUID] | None = None,
         incident_id: uuid.UUID | None = None,
         status: str | None = None,
+        firewall_history: bool = False,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[int, list[DefenseActionModel]]:
         """List defense actions with optional filters and total count."""
         base_query = select(DefenseActionModel)
         count_query = select(func.count(DefenseActionModel.id))
+        if firewall_history:
+            visible = DefenseActionModel.history_removed_at.is_(None)
+            base_query = base_query.where(visible)
+            count_query = count_query.where(visible)
 
         if node_id is not None:
             base_query = base_query.where(DefenseActionModel.node_id == node_id)
@@ -82,7 +111,8 @@ class DefenseRepository:
         total = total_result.scalar_one()
 
         items_stmt = (
-            base_query.order_by(DefenseActionModel.created_at.desc()).limit(limit).offset(offset)
+            base_query.order_by(DefenseActionModel.created_at.desc(), DefenseActionModel.id)
+            .limit(limit).offset(offset)
         )
         items_result = await self._session.execute(items_stmt)
         items = list(items_result.scalars().all())
@@ -224,7 +254,7 @@ class DefenseRepository:
         """Check if stateful blocking rules or in-flight commands remain for an incident."""
         stmt = select(func.count(DefenseActionModel.id)).where(
             DefenseActionModel.incident_id == incident_id,
-            DefenseActionModel.action_type != "UNBLOCK_IP_NFTABLES",
+            DefenseActionModel.action_type.not_in(["UNBLOCK_IP_NFTABLES", "ALERT_ONLY"]),
             or_(
                 DefenseActionModel.status.in_(
                     [

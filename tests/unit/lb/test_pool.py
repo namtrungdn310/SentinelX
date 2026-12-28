@@ -99,3 +99,21 @@ def test_backend_pool_stats_aggregation() -> None:
     assert stats["total_success"] == 14
     assert stats["total_errors"] == 1
     assert len(stats["backends"]) == 2
+
+
+def test_new_dynamic_backend_needs_a_successful_probe_before_routing() -> None:
+    pool = BackendPool()
+    configs = [BackendConfig(url="http://127.0.0.1:9000")]
+    pool.sync_pool(configs, check_new=True)
+    node = pool.backends[0]
+    assert pool.get_available_backends() == []
+    node.record_health_success(2)
+    assert pool.get_available_backends() == [node]
+    pool.sync_pool([])
+    pool.sync_pool(configs, check_new=True)
+    node = pool.backends[0]
+    node.record_health_failure(3, "timeout")
+    node.record_health_success(2)
+    assert pool.get_available_backends() == []
+    node.record_health_success(2)
+    assert pool.get_available_backends() == [node]

@@ -27,6 +27,8 @@ class PolicyActionType(StrEnum):
     RATE_LIMIT = "RATE_LIMIT"
 
     # Can thiệp Tài nguyên Host (Instantaneous)
+    RESTART_WORKLOAD = "RESTART_WORKLOAD"
+    CLEAR_APP_CACHE = "CLEAR_APP_CACHE"
     RESTART_SERVICE = "RESTART_SERVICE"
     KILL_PROCESS = "KILL_PROCESS"
     CLEAR_OS_CACHE = "CLEAR_OS_CACHE"

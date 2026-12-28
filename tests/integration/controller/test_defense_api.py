@@ -10,6 +10,44 @@ from tests.core_helpers import core_harness
 
 
 @pytest.mark.asyncio
+async def test_remove_firewall_history_keeps_commands_and_rejects_unsafe_batches() -> None:
+    async with core_harness() as h:
+        archive = "/api/v1/defense/history/delete"
+        actions = "/api/v1/defense/actions"
+        batch = {"project_id": h.project, "ids": []}
+        safe = [
+            ("BLOCK_IP_NFTABLES", "REVERTED"), ("BLOCK_IP_NFTABLES", "FAILED"),
+            ("UNBLOCK_IP_NFTABLES", "APPLIED"), ("BLOCK_IP_NFTABLES", "CANCELLED"),
+        ]
+        protected = [
+            ("BLOCK_IP_NFTABLES", "APPLIED"), ("UNBLOCK_IP_NFTABLES", "SENT"),
+            ("BLOCK_IP_NFTABLES", "PENDING"), ("ALERT_ONLY", "SKIPPED"),
+            ("RESTART_WORKLOAD", "FAILED"),
+        ]
+        ids = [uuid4() for _ in safe + protected]
+        async with h.sessions.begin() as db:
+            for key, (kind, state) in zip(ids, safe + protected, strict=True):
+                db.add(DefenseActionModel(
+                    id=key, node_id=UUID(h.node), action_type=kind, status=state,
+                    created_at=datetime.now(UTC),
+                    effective_until=datetime.now(UTC) - timedelta(days=1),
+                ))
+        batch["ids"] = [str(k) for k in ids[:len(safe)]]
+        other = await h.post("/projects", {"name": "Other firewall"})
+        wrong = {**batch, "project_id": other["project_id"]}
+        assert (await h.client.post(archive, json=wrong)).status_code == 409
+        for key in ids[len(safe):]:
+            mixed = {**batch, "ids": [str(ids[0]), str(key)]}
+            assert (await h.client.post(archive, json=mixed)).status_code == 409
+        assert (await h.client.post(archive, json=batch)).status_code == 204
+        history = (await h.client.get(actions, params={"firewall_history": True})).json()
+        assert history["total"] == len(protected)
+        assert {a["id"] for a in history["items"]} == {str(k) for k in ids[len(safe):]}
+        assert (await h.client.get(actions)).json()["total"] == len(ids)
+        assert (await h.client.get(f"{actions}/{ids[0]}")).json()["status"] == "REVERTED"
+
+
+@pytest.mark.asyncio
 async def test_defense_action_lifecycle_and_heartbeat_dispatch() -> None:
     async with core_harness() as h:
         action = await h.block()
@@ -24,6 +62,20 @@ async def test_defense_action_lifecycle_and_heartbeat_dispatch() -> None:
         assert saved["execution_metadata"] == {"executor": "nftables"}
         assert saved["effective_until"] and saved["applied_at"]
         assert await h.heartbeat() == []
+        path = f"/api/v1/projects/{h.project}/activity"
+        result = await h.client.get(path, params={"limit": 2})
+        assert result.status_code == 200
+        activity = result.json()
+        assert [row["event"] for row in activity] == [
+            "defense_action_updated",
+            "defense_action_created",
+        ]
+        assert activity[0]["data"]["status"] == "APPLIED"
+        assert activity[0]["data"]["node_id"] == h.node
+        assert all("command_payload" not in row["data"] for row in activity)
+        assert "delivery_token" not in result.text
+        other = await h.post("/projects", {"name": "other"})
+        assert (await h.client.get(f"/api/v1/projects/{other['project_id']}/activity")).json() == []
 
 
 @pytest.mark.asyncio
@@ -126,6 +178,11 @@ async def test_incident_tracks_delivery_and_execution_failures() -> None:
             incident_id=str(incident_id),
             target_ip="198.51.100.88",
         )
+        for status in ("RESOLVED", "FALSE_POSITIVE"):
+            premature = await h.client.patch(
+                f"/api/v1/incidents/{incident_id}", json={"status": status}
+            )
+            assert premature.status_code == 409
         async with h.sessions() as db:
             row = await db.get(DefenseActionModel, UUID(expired_action["id"]))
             assert row is not None

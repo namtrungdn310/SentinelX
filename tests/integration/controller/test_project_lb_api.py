@@ -1,5 +1,7 @@
 """Integration tests for Controller per-project dynamic Load Balancer APIs."""
 
+import asyncio
+import json
 from collections.abc import AsyncGenerator
 
 import aiohttp
@@ -16,6 +18,7 @@ from sentinelx_controller.infrastructure.database.base import Base
 from sentinelx_controller.infrastructure.database.session import get_db_session
 from sentinelx_controller.infrastructure.realtime import get_realtime_hub
 from sentinelx_controller.maintenance import reconcile_load_balancers
+from sentinelx_controller.modules.projects.lb_coordinator import _relay_traffic
 from sentinelx_lb.config import HealthCheckConfig, LBAlgorithm, LBSettings
 from sentinelx_lb.server import create_app as create_lb_app
 
@@ -42,13 +45,30 @@ async def dummy_backend() -> AsyncGenerator[tuple[str, int], None]:
     async def _health(_req: web.Request) -> web.Response:
         return web.json_response({"ok": True})
 
+    async def _serve(_req: web.Request) -> web.Response:
+        return web.Response(text="web")
+
     app = web.Application()
+    app.router.add_get("/", _serve)
     app.router.add_get("/health", _health)
     server = TestServer(app)
     await server.start_server()
     assert server.host is not None and server.port is not None
     yield server.host, server.port
     await server.close()
+
+
+@pytest.fixture
+async def worker_backend() -> AsyncGenerator[tuple[str, int], None]:
+    async def _serve(_req: web.Request) -> web.Response:
+        return web.Response(text="worker")
+
+    app = web.Application()
+    app.router.add_get("/", _serve)
+    app.router.add_get("/health", _serve)
+    async with TestServer(app, host="127.0.0.2") as server:
+        assert server.host is not None and server.port is not None
+        yield server.host, server.port
 
 
 @pytest.fixture
@@ -88,6 +108,7 @@ async def test_controller_per_project_dynamic_lb_lifecycle(
     controller_app: FastAPI,
     live_lb_server: str,
     dummy_backend: tuple[str, int],
+    worker_backend: tuple[str, int],
 ) -> None:
     host_ip, backend_port = dummy_backend
     transport = ASGITransport(app=controller_app)
@@ -129,7 +150,7 @@ async def test_controller_per_project_dynamic_lb_lifecycle(
             json={
                 "project_id": standalone_id,
                 "hostname": "worker-standalone",
-                "ip_address": "127.0.0.2" if host_ip != "127.0.0.2" else "127.0.0.3",
+                "ip_address": worker_backend[0],
                 "lb_role": "standalone",
             },
         )
@@ -156,14 +177,55 @@ async def test_controller_per_project_dynamic_lb_lifecycle(
         assert status_json["total_backends"] == 1
         assert status_json["backends"][0]["node_id"] == n2_id
         assert status_json["backends"][0]["url"].endswith(f":{backend_port}")
+        renamed = await client.patch(f"/api/v1/nodes/{n2_id}", json={"display_name": "Web 01"})
+        assert renamed.status_code == 200
+        current = (await client.get(f"/api/v1/projects/{standalone_id}/load-balancer")).json()
+        for field in ("node_id", "url", "name"):
+            assert current["backends"][0][field] == status_json["backends"][0][field]
 
         # 4. Promote worker-standalone to lb_backend via PATCH /nodes/{id}
         promote_res = await client.patch(
             f"/api/v1/nodes/{n1_id}",
-            json={"lb_role": "lb_backend", "lb_backend_port": backend_port + 1},
+            json={"lb_role": "lb_backend", "lb_backend_port": worker_backend[1]},
         )
         assert promote_res.status_code == 200
         assert promote_res.json()["lb_role"] == "lb_backend"
+
+        # Subscribe before the algorithm switch. No historical requests or probes.
+        project_url = f"/api/v1/projects/{standalone_id}"
+        lb_url = f"{project_url}/load-balancer"
+
+        async def wait_ready(count: int) -> None:
+            async with asyncio.timeout(6):
+                while (await client.get(lb_url)).json()["routable_backends"] != count:
+                    await asyncio.sleep(0.03)
+
+        async def route(expected_status: int = 200) -> str:
+            async with aiohttp.ClientSession() as proxy:
+                async with proxy.get(live_lb_server + "/") as response:
+                    assert response.status == expected_status
+                    return await response.text()
+
+        await wait_ready(2)
+        await route()
+        backends = (await client.get(lb_url)).json()["backends"]
+        traffic = _relay_traffic(
+            live_lb_server, standalone_id, {"Authorization": "Bearer ctrl-sync-secret"},
+            {b["url"]: b["node_id"] for b in backends},
+        )
+        assert await anext(traffic) == "data: []\n\n"
+
+        async def assert_dispatches(count: int, expected: set[str]) -> None:
+            destinations = {"worker": n1_id, "web": n2_id}
+            actual = [await route() for _ in range(count)]
+            assert set(actual) == expected
+            events: list[list[object]] = []
+            async with asyncio.timeout(2):
+                while len(events) < count:
+                    events.extend(json.loads((await anext(traffic)).removeprefix("data: ")))
+            assert events == [[destinations[name], 1] for name in actual]
+
+        await assert_dispatches(3, {"worker", "web"})
 
         # 5. Switch algorithm via Controller API
         algo_res = await client.patch(
@@ -174,6 +236,8 @@ async def test_controller_per_project_dynamic_lb_lifecycle(
         assert algo_res.json()["algorithm"] == "least_in_flight"
         assert algo_res.json()["total_backends"] == 2
 
+        await assert_dispatches(2, {"worker", "web"})
+
         # 6. Drain n1 from Controller API
         drain_res = await client.post(
             f"/api/v1/projects/{standalone_id}/load-balancer/backends/{n1_id}/state",
@@ -183,6 +247,41 @@ async def test_controller_per_project_dynamic_lb_lifecycle(
         drained = next(b for b in drain_res.json()["backends"] if b["node_id"] == n1_id)
         assert drained["admin_enabled"] is False
         assert drained["is_healthy"] is True
+        await assert_dispatches(2, {"web"})
+        refused = await client.post(f"{lb_url}/backends/{n2_id}/state", json={"enabled": False})
+        assert refused.status_code == 409
+        journal = (await client.get(f"{project_url}/journal")).json()["items"]
+        changes = [e["data"] for e in journal if e["event"] == "admin_action"]
+        assert any("Least In-Flight" in e["message"] for e in changes)
+        assert [e["node_id"] for e in changes if "tạm rút" in e["message"]] == [n1_id]
+        assert "ctrl-sync-secret" not in str(changes)
+        await assert_dispatches(1, {"web"})
+
+        # 7. Exercise the Dashboard PATCH path, including preserving manual drain.
+        config = (await client.get(project_url)).json()["load_balancer"]
+        for enabled in (False, True):
+            toggle = await client.patch(
+                project_url,
+                json={
+                    "load_balancer": {**config, "enabled": enabled},
+                    "expected_load_balancer": config,
+                },
+            )
+            assert toggle.status_code == 200, toggle.text
+            config = toggle.json()["load_balancer"]
+            assert config["enabled"] is enabled
+            if not enabled:
+                assert toggle.json()["lb_endpoint"] is None
+                assert (await client.get(lb_url)).json()["sync_status"] == "disabled"
+                await route(503)
+                async with asyncio.timeout(2):
+                    assert await anext(traffic, None) is None
+        await wait_ready(1)
+        assert [await route(), await route()] == ["web", "web"]
+        resumed = await client.post(f"{lb_url}/backends/{n1_id}/state", json={"enabled": True})
+        assert resumed.status_code == 200
+        await wait_ready(2)
+        assert {await route(), await route()} == {"worker", "web"}
 
 
 @pytest.mark.asyncio
@@ -332,6 +431,11 @@ async def test_exclusive_owner_and_background_reconciliation_preserve_drain(
         async with aiohttp.ClientSession() as raw:
             response = await raw.get(live_lb_server + "/lb/status")
             restored = await response.json()
+            async with asyncio.timeout(6):
+                while restored["pool"]["healthy_backends"] != 1:
+                    await asyncio.sleep(0.03)
+                    response = await raw.get(live_lb_server + "/lb/status")
+                    restored = await response.json()
         assert restored["health_check"]["enabled"] is True
         assert restored["health_check"]["path"] == "/health"
         assert restored["pool"]["backends"][0]["admin_enabled"] is False
@@ -346,3 +450,144 @@ async def test_exclusive_owner_and_background_reconciliation_preserve_drain(
             "/api/v1/projects", json={"name": "New owner", "load_balancer": config}
         )
         assert claimed.status_code == 201, claimed.text
+
+
+@pytest.mark.asyncio
+async def test_dashboard_save_switches_live_routing_with_a_request_in_flight(
+    controller_app: FastAPI, live_lb_server: str
+) -> None:
+    """Exercise the dashboard PATCH, including a switch back before the first GET completes."""
+    controller_app.state.settings.default_lb_url = live_lb_server
+    release = asyncio.Event()
+
+    async def serve(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(headers={"X-Target": request.host})
+        await response.prepare(request)
+        if request.path == "/hold":
+            await release.wait()
+        await response.write_eof()
+        return response
+
+    def backend(host: str) -> TestServer:
+        app = web.Application()
+        app.router.add_get("/{path:.*}", serve)
+        return TestServer(app, host=host)
+
+    async with (
+        backend("127.0.0.1") as first,
+        backend("127.0.0.2") as second,
+        AsyncClient(transport=ASGITransport(app=controller_app), base_url="http://test") as client,
+        aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as proxy,
+    ):
+        created = await client.post(
+            "/api/v1/projects", json={"name": "Switch", "load_balancer": {"enabled": True}}
+        )
+        assert created.status_code == 201
+        project_id = created.json()["project_id"]
+        url = f"/api/v1/projects/{project_id}"
+        for index, server in enumerate((first, second)):
+            node = await client.post(
+                "/api/v1/nodes",
+                json={
+                    "project_id": project_id,
+                    "hostname": f"switch-{index}",
+                    "ip_address": server.host,
+                    "lb_role": "lb_backend",
+                    "lb_backend_port": server.port,
+                },
+            )
+            assert node.status_code == 201, node.text
+
+        async def switch(algorithm: str, count: int) -> None:
+            original = (await client.get(url)).json()["load_balancer"]
+            desired = {**original, "algorithm": algorithm}
+            saved = await client.patch(
+                url, json={"load_balancer": desired, "expected_load_balancer": original}
+            )
+            assert saved.status_code == 200, saved.text
+            assert (await client.get(url)).json()["load_balancer"] == desired
+            runtime = (await client.get(f"{url}/load-balancer")).json()
+            assert runtime["sync_status"] == "synced"
+            assert runtime["algorithm"] == algorithm
+            assert runtime["total_in_flight"] == 1
+            assert runtime["total_requests"] == count
+
+        async def target() -> str:
+            async with proxy.get(live_lb_server + "/") as response:
+                assert response.status == 200
+                await response.read()
+                return response.headers["X-Target"]
+
+        async with asyncio.timeout(6):
+            while (await client.get(f"{url}/load-balancer")).json()["routable_backends"] != 2:
+                await asyncio.sleep(0.03)
+
+        async with proxy.get(live_lb_server + "/hold") as held:
+            try:
+                busy = held.headers["X-Target"]
+                idle = await target()
+                assert idle != busy
+                await switch("least_in_flight", 2)
+                assert [await target() for _ in range(3)] == [idle, idle, idle]
+                await switch("round_robin", 5)
+                assert [await target() for _ in range(4)] == [busy, idle, busy, idle]
+            finally:
+                release.set()
+            await held.read()
+        final = (await client.get(f"{url}/load-balancer")).json()
+        assert final["total_in_flight"] == 0
+        assert final["total_success"] == 9
+
+
+@pytest.mark.asyncio
+async def test_lb_form_rejects_stale_save_before_sync(
+    controller_app: FastAPI, live_lb_server: str
+) -> None:
+    controller_app.state.settings.default_lb_url = live_lb_server
+    transport = ASGITransport(app=controller_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        created = await client.post(
+            "/api/v1/projects", json={"name": "Shared", "load_balancer": {"enabled": True}}
+        )
+        url = f"/api/v1/projects/{created.json()['project_id']}"
+        original = created.json()["load_balancer"]
+        changed = {**original, "algorithm": "least_in_flight", "failure_threshold": 5}
+        saved = await client.patch(
+            url, json={"load_balancer": changed, "expected_load_balancer": original}
+        )
+        assert saved.status_code == 200
+        stale = await client.patch(
+            url,
+            json={
+                "name": "Stale",
+                "expected_load_balancer": original,
+                "load_balancer": {**original, "enabled": False},
+            },
+        )
+        assert stale.status_code == 409
+        current = (await client.get(url)).json()
+        assert current["load_balancer"] == changed
+        assert current["name"] == "Shared"
+        runtime = (await client.get(f"{url}/load-balancer")).json()
+        assert runtime["algorithm"] == "least_in_flight"
+        assert runtime["health_check"]["failure_threshold"] == 5
+        assert runtime["enabled"]
+
+
+@pytest.mark.asyncio
+async def test_system_lb_address_is_managed_even_when_disabled(controller_app: FastAPI) -> None:
+    controller_app.state.settings.default_lb_url = "http://lb.test:8080"
+    transport = ASGITransport(app=controller_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        custom = {"enabled": False, "lb_url": "http://other.test:8080"}
+        data = {"name": "Override", "load_balancer": custom}
+        assert (await client.post("/api/v1/projects", json=data)).status_code == 403
+        created = await client.post("/api/v1/projects", json={"name": "Managed"})
+        url = f"/api/v1/projects/{created.json()['project_id']}"
+        assert (await client.patch(url, json=data)).status_code == 403
+        assert (await client.put(f"{url}/load-balancer", json=custom)).status_code == 403
+        for path in ("//example.test", "http://example.test", "/a b", "/a#b"):
+            result = await client.patch(url, json={"load_balancer": {"health_path": path}})
+            assert result.status_code == 422
+        controller_app.state.settings.allow_custom_lb_urls = True
+        assert (await client.post("/api/v1/projects", json=data)).status_code == 201

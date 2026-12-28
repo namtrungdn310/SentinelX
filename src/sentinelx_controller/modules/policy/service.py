@@ -7,8 +7,9 @@ from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
 
-from sentinelx_common.contracts.command_parameters import SUPPORTED_ACTIONS
+from sentinelx_common.contracts.command_parameters import SUPPORTED_ACTIONS, WORKLOAD_ACTIONS
 from sentinelx_common.contracts.detection import DetectionEventContract
+from sentinelx_common.contracts.incidents import IncidentDecision, IncidentResponse
 from sentinelx_common.contracts.policy import (
     DefensePolicyCreateRequest,
     DefensePolicyListResponse,
@@ -22,6 +23,7 @@ from sentinelx_common.contracts.policy import (
     PolicyEvaluationRequest,
     PolicyEvaluationResult,
 )
+from sentinelx_controller.infrastructure.realtime.publisher import CommittedPublisher
 from sentinelx_controller.modules.policy.engine import PolicyEngine
 from sentinelx_controller.modules.policy.models import (
     DefensePolicyModel,
@@ -51,12 +53,39 @@ class PolicyService:
         repository: PolicyRepository,
         engine: PolicyEngine,
         protected_cidrs: list[str] | None = None,
+        publisher: CommittedPublisher | None = None,
     ) -> None:
+        self._publisher = publisher
         self._repo = repository
         self._engine = engine
         self._protected_cidrs = protected_cidrs or []
 
     # ─── DEFENSE POLICIES CRUD ───
+
+    async def incident_history(
+        self, incidents: list[IncidentResponse], limit: int = 1
+    ) -> dict[str, list[IncidentDecision]]:
+        by_id = {i.id: i for i in incidents}
+        history: dict[str, list[IncidentDecision]] = {}
+        if not by_id:
+            return history
+        for row in await self._repo.incident_decisions(list(by_id), limit):
+            key = row.snapshot["event"]["incident_id"]
+            if key not in by_id or str(row.node_id) != by_id[key].node_id:
+                continue
+            result = row.snapshot.get("result") or {}
+            decision = IncidentDecision(
+                event_id=row.event_id,
+                created_at=row.created_at,
+                status=result.get("status", "UNKNOWN"),
+                action_type=result.get("action_type"),
+                automatic=bool(result.get("is_auto_execute")),
+                reason=str(result.get("reason") or ""),
+            )
+            history.setdefault(key, []).append(decision)
+            if len(history[key]) == 1:
+                by_id[key].latest_decision = decision
+        return history
 
     async def list_decisions(
         self, node_id: str | None, limit: int, offset: int
@@ -104,7 +133,12 @@ class PolicyService:
             enabled=request.enabled,
             priority=request.priority,
         )
+        self._validate_workload(model)
         saved = await self._repo.create_policy(model)
+        if self._publisher:
+            self._publisher.administration(
+                str(saved.project_id), f"Đã tạo chính sách · {saved.name}"
+            )
         return self._to_policy_response(saved)
 
     async def get_policy(self, policy_id_str: str) -> DefensePolicyResponse:
@@ -165,6 +199,7 @@ class PolicyService:
                 detail="Defense policy not found",
             )
 
+        previous = self._to_policy_response(model)
         if request.name is not None:
             model.name = request.name
         if request.action_type is not None:
@@ -189,8 +224,17 @@ class PolicyService:
         if request.priority is not None:
             model.priority = request.priority
 
+        self._validate_workload(model)
         saved = await self._repo.save_policy(model)
-        return self._to_policy_response(saved)
+        result = self._to_policy_response(saved)
+        if self._publisher and result != previous:
+            action = "cập nhật"
+            if result.enabled != previous.enabled:
+                action = "bật" if result.enabled else "tắt"
+            self._publisher.administration(
+                result.project_id, f"Đã {action} chính sách · {result.name}"
+            )
+        return result
 
     async def delete_policy(self, policy_id_str: str) -> None:
         """Xóa chính sách phòng thủ."""
@@ -207,6 +251,10 @@ class PolicyService:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Defense policy not found",
+            )
+        if self._publisher:
+            self._publisher.administration(
+                str(model.project_id), f"Đã xóa chính sách · {model.name}"
             )
         await self._repo.delete_policy(model)
 
@@ -257,6 +305,10 @@ class PolicyService:
             description=request.description.strip() or None if request.description else None,
         )
         saved = await self._repo.create_whitelist(model)
+        if self._publisher:
+            self._publisher.administration(
+                str(saved.project_id), f"Đã thêm {saved.ip_or_cidr} vào danh sách an toàn"
+            )
         return self._to_whitelist_response(saved)
 
     async def seed_default_policies(self, project_id_str: str) -> DefensePolicyListResponse:
@@ -329,6 +381,7 @@ class PolicyService:
             ),
         ]
 
+        added = 0
         for name, ev_type, action_type, cooldown, block_sec, priority, is_auto in default_specs:
             if ev_type in existing_types:
                 continue
@@ -347,6 +400,11 @@ class PolicyService:
                 )
             )
 
+            added += 1
+        if added and self._publisher:
+            self._publisher.administration(
+                str(project_uuid), f"Đã thêm {added} chính sách mặc định"
+            )
         updated = await self._repo.list_policies(project_id=project_uuid)
         return DefensePolicyListResponse(
             total=len(updated),
@@ -383,6 +441,10 @@ class PolicyService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Whitelist entry not found",
             )
+        if self._publisher:
+            self._publisher.administration(
+                str(model.project_id), f"Đã xóa {model.ip_or_cidr} khỏi danh sách an toàn"
+            )
         await self._repo.delete_whitelist(model)
 
     # ─── EVALUATION ───
@@ -414,6 +476,7 @@ class PolicyService:
         *,
         extra_protected_cidrs: list[str] | None = None,
         dry_run: bool = False,
+        supported_actions: list[str] | None = None,
     ) -> PolicyEvaluationResult:
         """Đánh giá sự kiện và kiểm tra quy tắc phòng thủ."""
         policies = await self._repo.list_policies(project_id=project_id)
@@ -422,7 +485,10 @@ class PolicyService:
         for cidr in extra_protected_cidrs or []:
             if cidr and cidr not in effective_protected:
                 effective_protected.append(cidr)
+        current = datetime.now(UTC)
         result = self._engine.evaluate(
+            now=current,
+            supported_actions=supported_actions,
             event=event,
             policies=policies,
             whitelists=whitelists,
@@ -441,6 +507,8 @@ class PolicyService:
                 policies,
                 whitelists,
                 controller_ip,
+                now=current,
+                supported_actions=supported_actions,
                 last_authorized_at=state.last_authorized_at if state else None,
                 protected_cidrs=effective_protected,
             )
@@ -463,6 +531,16 @@ class PolicyService:
                 )
             )
         return result
+
+    @staticmethod
+    def _validate_workload(model: DefensePolicyModel) -> None:
+        if model.action_type in WORKLOAD_ACTIONS and (
+            model.event_type != WORKLOAD_ACTIONS[model.action_type]
+            or model.target_params
+            or model.cooldown_seconds < 30
+            or model.block_duration_seconds != 0
+        ):
+            raise HTTPException(422, "Invalid recovery detector, target, TTL or cooldown (<30s)")
 
     @staticmethod
     def _validate_action(action: str, duration: int) -> None:

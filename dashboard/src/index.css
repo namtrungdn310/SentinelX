@@ -1,54 +1,94 @@
 @import "./App.css";
 
+
 :root {
     color-scheme: light;
     font-family: "Be Vietnam Pro", "Segoe UI", sans-serif;
-    color: #202124;
-    background: #f5f6f7;
+    color: var(--text-primary);
+    background: var(--bg-canvas);
     font-synthesis: none;
     text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
     --font-sans: "Be Vietnam Pro", "Segoe UI", sans-serif;
     --font-mono: "IBM Plex Mono", Consolas, monospace;
-    --bg-canvas: #f5f6f7;
-    --bg-panel: #ffffff;
-    --bg-panel-header: #f8f9fa;
-    --bg-subtle: #eceef1;
-    --bg-panel-hover: #f1f3f5;
-    --bg-terminal: #f9fafb;
-    --border-subtle: #e1e3e6;
-    --border-strong: #7a838f;
-    --text-primary: #202124;
-    --text-secondary: #50565e;
-    --text-muted: #626a73;
-    --brand-indigo: #3459c7;
-    --brand-indigo-hover: #24469f;
-    --brand-indigo-subtle: #eef2fa;
+    --bg-canvas: #fff;
+    --bg-panel: #fff;
+    --bg-panel-header: #f6f8f9;
+    --bg-subtle: #edf1f2;
+    --bg-panel-hover: #f2f6f6;
+    --bg-terminal: #f3f5f6;
+    --border-subtle: #dce2e5;
+    --border-strong: #a5afb6;
+    --text-primary: #131c23;
+    --text-secondary: #39454f;
+    --text-muted: #5e6b76;
+    --brand-indigo: var(--brand-cyan);
+    --brand-indigo-hover: #004f49;
+    --brand-indigo-subtle: var(--brand-cyan-subtle);
+    --brand-ink: #25282d;
     --brand-cyan: #147d73;
-    --brand-cyan-subtle: #e8f4f1;
-    --chart-cpu: #147d73;
-    --chart-memory: #6554c0;
-    --status-ok: #17704d;
-    --status-ok-bg: #ecf6f0;
+    --brand-cyan-subtle: #e3f3ef;
+    --chart-cpu: #007f72;
+    --chart-memory: #6158b8;
+    --chart-third: #3174bd;
+    --chart-fourth: #a04070;
+    --signal: #d74c00;
+    --status-ok: #007353;
+    --status-ok-bg: #e9f7f0;
     --status-ok-border: #b8d9c6;
-    --status-warn: #945d0b;
-    --status-warn-bg: #fff5e5;
-    --status-warn-border: #e7cca0;
-    --status-crit: #b93643;
+    --status-warn: #ac4000;
+    --status-warn-bg: #fff4e9;
+    --status-warn-border: #f0be97;
+    --status-crit: #b3293a;
     --status-crit-bg: #fff0f1;
     --status-crit-border: #e8b8be;
-    --status-neutral: #636b75;
-    --status-neutral-bg: #eff1f3;
-    --status-neutral-border: #cdd2d7;
-    --focus-ring: #000000;
-    --bg-selected: #eef1f5;
-    --action-primary: #25282d;
-    --radius-xs: 6px;
-    --radius-sm: 10px;
-    --radius-md: 18px;
-    --radius-lg: 24px;
-    --space-card: 16px;
-    --space-section: 24px;
+    --status-neutral: var(--text-muted);
+    --status-neutral-bg: var(--bg-subtle);
+    --status-neutral-border: var(--border-subtle);
+    --focus-ring: var(--brand-cyan);
+    --bg-selected: #dcefeb;
+    --action-primary: #006b60;
+    --action-hover: #00554e;
+    --radius-xs: 4px;
+    --radius-sm: 5px;
+    --radius-md: 6px;
+    --radius-lg: 9px;
+    --space-card: 12px;
+    --space-section: 18px;
+}
+:root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg-canvas: #11181e;
+    --bg-panel: #161f26;
+    --bg-panel-header: #1b262e;
+    --bg-subtle: #23303a;
+    --bg-panel-hover: #202d36;
+    --bg-terminal: #10171c;
+    --border-subtle: #303f49;
+    --border-strong: #5d717c;
+    --text-primary: #edf3f6;
+    --text-secondary: #c5d2da;
+    --text-muted: #a0b2bf;
+    --brand-indigo-hover: #a2f8ec;
+    --brand-cyan: #62d7c7;
+    --brand-cyan-subtle: #163a36;
+    --bg-selected: #163c39;
+    --chart-cpu: #45d4bd;
+    --chart-memory: #b6acff;
+    --chart-third: #82bcfc;
+    --chart-fourth: #ee9fca;
+    --signal: #ff904e;
+    --status-ok: #67dbad;
+    --status-ok-bg: #12362c;
+    --status-ok-border: #265947;
+    --status-warn: #ffab72;
+    --status-warn-bg: #35271e;
+    --status-warn-border: #7b5130;
+    --status-crit: #ff929d;
+    --status-crit-bg: #3b2027;
+    --status-crit-border: #78414a;
+    --action-primary: #00796c;
+    --action-hover: #00695e;
 }
 * {
     box-sizing: border-box;
@@ -115,27 +155,10 @@ button:active:not(:disabled) {
     filter: brightness(0.9);
 }
 ::selection {
-    background: #dde5f5;
+    background: var(--bg-selected);
     color: var(--text-primary);
 }
-/* Ẩn hoàn toàn thanh cuộn khi lướt lên xuống nhưng vẫn giữ khả năng cuộn */
-html,
-body,
-* {
-    scrollbar-width: none !important; /* Firefox */
-    -ms-overflow-style: none !important; /* IE & Edge */
-}
-::-webkit-scrollbar {
-    display: none !important;
-    width: 0 !important;
-    height: 0 !important;
-    background: transparent !important;
-}
-::-webkit-scrollbar-thumb,
-::-webkit-scrollbar-track {
-    display: none !important;
-    background: transparent !important;
-}
+* { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
 .font-mono {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
@@ -167,8 +190,8 @@ body,
     transform: translateY(1px);
 }
 .btn-primary {
-    background: #000000 !important;
-    border: 1px solid #000000 !important;
+    background: var(--action-primary) !important;
+    border: 1px solid var(--action-primary) !important;
     color: #ffffff !important;
     font-family: var(--font-sans);
     font-weight: 500;
@@ -176,13 +199,13 @@ body,
     transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease, transform 100ms ease;
 }
 .btn-primary:hover:not(:disabled) {
-    background: #262626 !important;
-    border-color: #262626 !important;
+    background: var(--action-hover) !important;
+    border-color: var(--action-hover) !important;
     color: #ffffff !important;
     box-shadow: 0 2px 4px rgba(0, 0, 0, 0.12);
 }
 .btn-primary:active:not(:disabled) {
-    background: #000000 !important;
+    background: var(--action-primary) !important;
     transform: translateY(1px);
     box-shadow: none;
 }
@@ -199,7 +222,7 @@ body,
     stroke: #ffffff !important;
 }
 .btn-outline {
-    background: #ffffff !important;
+    background: var(--bg-panel) !important;
     border: 1px solid var(--border-subtle) !important;
     color: var(--text-primary) !important;
     font-family: var(--font-sans);
@@ -209,8 +232,8 @@ body,
 }
 .btn-outline:hover:not(:disabled) {
     background: var(--bg-panel-hover) !important;
-    border-color: #000000 !important;
-    color: #000000 !important;
+    border-color: var(--brand-cyan) !important;
+    color: var(--brand-cyan) !important;
     box-shadow: 0 2px 4px rgba(0, 0, 0, 0.06);
 }
 .btn-outline:active:not(:disabled) {
@@ -247,7 +270,7 @@ body,
     width: 36px;
     height: 36px;
     border: 1px solid var(--border-subtle);
-    background: #ffffff;
+    background: var(--bg-panel);
     border-radius: var(--radius-xs);
     color: var(--text-secondary);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
@@ -255,8 +278,8 @@ body,
 }
 .icon-button:hover {
     background: var(--bg-panel-hover);
-    color: #000000;
-    border-color: #000000;
+    color: var(--brand-cyan);
+    border-color: var(--brand-cyan);
 }
 .icon-button:active:not(:disabled) {
     transform: translateY(1px);
@@ -348,9 +371,9 @@ body,
 }
 .status-badge.info,
 .status-badge.pending {
-    color: #2f353d;
-    background: #f2f4f7;
-    border-color: #d4d8df;
+    color: var(--text-primary);
+    background: var(--bg-subtle);
+    border-color: var(--border-subtle);
 }
 .health-dot.ok {
     color: var(--status-ok);
@@ -367,20 +390,24 @@ body,
 .modal-overlay {
     position: fixed;
     inset: 0;
+    height: min(100%, 100dvh);
     z-index: 100;
     background: rgb(32 33 36 / 32%);
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 20px;
+    padding: clamp(8px, 2.5vmin, 20px);
 }
 .modal-content {
     width: 100%;
+    min-width: 0;
     max-width: 560px;
-    max-height: min(90vh, 760px);
+    max-height: min(100%, 840px);
     display: flex;
     flex-direction: column;
-    overflow: hidden;
+    overflow: auto;
+    overscroll-behavior: contain;
+    overflow-wrap: anywhere;
     background: var(--bg-panel);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-lg);
@@ -397,6 +424,13 @@ body,
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-panel);
     margin-bottom: 0;
+}
+.modal-header > div {
+    min-width: 0;
+}
+.modal-header .icon-button,
+.modal-eyebrow > svg {
+    flex: none;
 }
 .modal-header h2,
 .modal-header h3 {
@@ -418,7 +452,7 @@ body,
     min-height: 0;
     display: flex;
     flex-direction: column;
-    overflow: hidden;
+    gap: 0;
 }
 .modal-body {
     flex: 1 1 auto;
@@ -426,12 +460,16 @@ body,
     overflow-y: auto;
     overscroll-behavior: contain;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-auto-rows: max-content;
+    align-content: start;
     gap: 16px;
     padding: 20px 24px;
 }
 .modal-actions {
     flex-shrink: 0;
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     align-items: center;
     gap: 10px;
@@ -439,6 +477,25 @@ body,
     padding: 14px 24px;
     background: var(--bg-panel);
     margin-top: auto;
+}
+.modal-content .btn {
+    white-space: normal;
+    max-width: 100%;
+}
+.modal-content :is(input, select, textarea) {
+    min-width: 0;
+    max-width: 100%;
+}
+.modal-content .form-group {
+    grid-template-columns: minmax(0, 1fr);
+}
+/* On short screens let the entire dialog scroll, including its actions. */
+@media (max-height: 500px) {
+    .modal-content > form,
+    .modal-body {
+        flex: none;
+        overflow: visible;
+    }
 }
 .form-group {
     display: grid;
@@ -471,12 +528,12 @@ body,
 .form-group input:focus,
 .form-group select:focus,
 .form-group textarea:focus {
-    border-color: #000000 !important;
+    border-color: var(--brand-cyan) !important;
     outline: none !important;
     box-shadow: none !important;
 }
 
-/* Viền khung 1 màu đen thuần khi click vào, mỏng sắc nét không pha trộn */
+/* Focus the parent when the control contains an input. */
 input:focus,
 select:focus,
 textarea:focus,
@@ -485,13 +542,12 @@ select:focus-visible,
 textarea:focus-visible,
 .search-box:focus-within,
 .global-search:focus-within,
-.event-search:focus-within,
+.journal-search:focus-within,
 .scope-filters select:focus,
 .filter-group select:focus,
-.telemetry-controls select:focus,
-.telemetry-host-toolbar select:focus,
+.node-history-controls select:focus,
 .defense-toolbar select:focus {
-    border-color: #000000 !important;
+    border-color: var(--brand-cyan) !important;
     outline: none !important;
     box-shadow: none !important;
 }
@@ -537,6 +593,7 @@ textarea:focus-visible,
 }
 .host-detail-summary {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
@@ -565,14 +622,13 @@ textarea:focus-visible,
     text-align: right;
     margin: 0;
     overflow-wrap: anywhere;
-    white-space: nowrap;
+    min-width: 0;
 }
 .detail-resource-grid {
     display: grid;
-    grid-template-columns: repeat(3, minmax(150px, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     align-items: center;
     margin: 0;
-    overflow-x: auto;
 }
 .detail-resource-grid > div {
     min-width: 0;
@@ -585,7 +641,7 @@ textarea:focus-visible,
     column-gap: 6px;
     row-gap: 4px;
     padding: 6px 10px;
-    white-space: nowrap;
+    text-align: center;
 }
 .detail-resource-grid > div:not(:last-child) {
     border-right: 1px solid var(--border-subtle);
@@ -813,13 +869,13 @@ textarea:focus-visible,
     background: var(--bg-canvas);
     border: 1px solid var(--border-subtle);
 }
-.node-inline-edit-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-    gap: 10px;
+.node-inline-edit-panel small {
+    color: var(--text-muted);
+    font-size: 13px;
 }
 .node-inline-edit-actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
 }
 .node-detail-footer {
@@ -831,6 +887,7 @@ textarea:focus-visible,
 }
 .node-delete-zone {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     margin-right: auto;
@@ -864,8 +921,8 @@ kbd {
         font-size: 16px;
         min-height: 44px;
     }
-    .modal-content {
-        padding: 18px;
+    .modal-header, .modal-body, .modal-actions {
+        padding: 14px;
     }
     .modal-content .icon-button,
     .modal-content .btn {
@@ -891,6 +948,19 @@ kbd {
     .install-token-header > button,
     .install-actions-row > button {
         width: 100%;
+    }
+}
+@media (max-width: 480px) {
+    .detail-properties > div {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 3px;
+    }
+    .detail-properties dd {
+        text-align: left;
+    }
+    .modal-actions {
+        gap: 8px;
     }
 }
 @media (prefers-reduced-motion: reduce) {

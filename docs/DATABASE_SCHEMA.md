@@ -1,6 +1,6 @@
 # SentinelX — Database Schema (PostgreSQL 16)
 
-Schema thực tế khớp với SQLAlchemy models (`src/sentinelx_controller/modules/*/models.py`) và Alembic head **`0011_lb_control_plane`** (**14 bảng**).
+Schema PostgreSQL sử dụng Alembic head **`0016_firewall_history`** (**15 bảng**).
 
 > Controller sử dụng **duy nhất PostgreSQL**. Riêng Agent có 1 file SQLite cục bộ (`commands.sqlite3`) chỉ dùng làm receipt journal để đảm bảo idempotent khi nhận lại lệnh.
 
@@ -12,6 +12,8 @@ Schema thực tế khớp với SQLAlchemy models (`src/sentinelx_controller/mod
 erDiagram
     projects ||--o{ nodes : contains
     projects ||--o{ incidents : scopes
+    projects |o--o{ project_activity : scopes
+    nodes |o--o{ project_activity : reports
     projects ||--o{ defense_policies : defines
     projects ||--o{ ip_whitelist : protects
     nodes ||--o{ agent_enrollments : enrolls
@@ -31,11 +33,11 @@ erDiagram
 
 ---
 
-## 2. Danh mục 14 bảng
+## 2. Danh mục 15 bảng
 
 ### Registry & LB Control Plane
 1. **`projects`**: `id` (PK), `name` (unique), `description`, `lb_config` (JSONB), `lb_endpoint` (nullable unique, endpoint chuẩn hóa đang được project sở hữu), `created_at`, `updated_at`.
-2. **`nodes`**: `id` (PK), `project_id` (FK), `hostname`, `ip_address`, `os_info`, `lb_role` (`standalone` | `lb_backend`), `lb_backend_port`, `lb_health_path`, `lb_admin_enabled` (desired drain state), `agent_version`, `agent_capabilities` (JSONB — hardware, runtime readiness và settings), `status`, `last_seen_at`, `created_at`, `updated_at`.
+2. **`nodes`**: `id` (PK), `project_id` (FK), `hostname`, `display_name` (tên hiển thị tùy chọn, tối đa 60 ký tự), `ip_address` (nullable), `lb_backend_ip` (IP nhận tải đã chọn), `os_info`, `lb_role` (`standalone` | `lb_backend`), `lb_backend_port`, `lb_health_path`, `lb_admin_enabled` (desired drain state), `agent_version`, `agent_capabilities` (JSONB — addresses, hardware, runtime readiness và settings), `status`, `last_seen_at`, `created_at`, `updated_at`.
 3. **`agent_enrollments`**: `id` (PK), `node_id` (FK), `enrollment_token` (unique), `status`, `agent_id`, `expires_at`, `enrolled_at`, `created_at`, `updated_at`.
 
 ### Telemetry
@@ -52,8 +54,10 @@ erDiagram
 10. **`ip_whitelist`**: `id` (PK), `project_id` (FK), `ip_or_cidr`, `description`, `created_at`.
 11. **`policy_decisions`**: `id` (PK), `node_id` (FK), `event_id` (String(36), không có FK), `created_at`, `snapshot` (JSONB — audit trail).
 12. **`policy_execution_state`**: `key` (PK, hash scope node/policy/target), `node_id` (FK, index), `last_authorized_at` (cooldown bền vững xuyên restart/multi-worker).
-13. **`defense_actions`**: `id` (PK), `incident_id` (FK nullable), `policy_id` (FK nullable), `node_id` (FK), `action_type`, `target_ip`, `command_payload` (JSONB), `status`, `agent_ack_at`, `error_message`, `created_at`, `expires_at`, `leased_until`, `delivery_token`, `attempts`, `applied_at`, `executed_at`, `effective_until`, `execution_metadata` (JSONB).
+13. **`defense_actions`**: `id` (PK), `incident_id` (FK nullable), `policy_id` (FK nullable), `node_id` (FK), `action_type`, `target_ip`, `command_payload` (JSONB), `status`, `agent_ack_at`, `error_message`, `created_at`, `expires_at`, `leased_until`, `delivery_token`, `attempts`, `applied_at`, `executed_at`, `effective_until`, `execution_metadata` (JSONB), `history_removed_at` (nullable).
 14. **`recovery_actions`**: `id` (PK), `defense_action_id` (FK), `incident_id` (FK nullable), `node_id` (FK nullable), `command_id`, `reason`, `status`, `executed_at`, `attempts`, `next_retry_at`, `error_message`, `resolution_done`.
+
+15. **`project_activity`** lưu loại sự kiện, thời điểm UTC và các trường hiển thị được chọn. Phạm vi được xác định qua `project_id` hoặc `node_id`. Khi xóa máy chủ, các dòng gắn với máy chủ đó cũng bị xóa.
 
 ---
 
@@ -72,6 +76,10 @@ erDiagram
 | `0010_core_reliability` | Lease/token fencing, `policy_decisions`, `policy_execution_state`, `correlation_key`, `effective_until` |
 | `0011_lb_control_plane` | `projects.lb_config`, `nodes.lb_role`, `lb_backend_port`, `lb_health_path` |
 | `0012_level2_readiness` | Exclusive LB endpoint, durable drain, process metadata, metric deduplication/unique, `defense_actions.expires_at NOT NULL`, vô hiệu hóa policy cần quyền chưa hỗ trợ |
+| `0013_project_activity` | Tạo bảng hoạt động và khôi phục các mốc đăng ký, sự cố, bảo vệ có thời gian đã lưu. Lịch sử chuyển trạng thái kết nối bắt đầu từ khi nâng cấp. |
+| `0014_node_display_name` | Thêm `nodes.display_name` cho dashboard, giữ nguyên hostname và IP của tất cả máy hiện có. |
+| `0015_agent_discovery` | Cho phép chờ Agent báo IP và lưu riêng IP nhận tải. Trước khi hạ phiên bản cần chuyển các IP còn trống và các IP nhận tải đã chọn sang cấu hình tương thích. |
+| `0016_firewall_history` | Thêm `history_removed_at` để ẩn lệnh đã kết thúc khỏi lịch sử tường lửa, giữ kết quả thực thi để đối chiếu. |
 
 `0012` giữ dòng có `id` lớn nhất khi dữ liệu cũ trùng `(node_id, observed_at)`;
 backfill expiry thiếu bằng `created_at` để không kéo dài lệnh cũ. Sao lưu trước nâng cấp.
